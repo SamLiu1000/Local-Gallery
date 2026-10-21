@@ -285,6 +285,7 @@ const DetailPanel = (() => {
         positivePrompt = document.getElementById('positivePrompt');
         negativePrompt = document.getElementById('negativePrompt');
         paramsGrid = document.getElementById('paramsGrid');
+        initParamAutoCopy();
         rawMetadataPanel = document.getElementById('rawMetadataPanel');
         rawMetadataList = document.getElementById('rawMetadataList');
         imageTags = document.getElementById('imageTags');
@@ -745,7 +746,13 @@ const DetailPanel = (() => {
     // ==================== 提示词版本管理 ====================
 
     async function loadPromptVersions(imgData) {
-        currentPromptVersions = await Storage.getPromptVersions(imgData.path);
+        try {
+            currentPromptVersions = await Storage.getPromptVersions(imgData.path);
+        } catch (e) {
+            // 读取失败（如数据库不可用）降级为空列表，不阻塞详情面板
+            console.warn('[Detail] 读取提示词版本失败:', e);
+            currentPromptVersions = [];
+        }
 
         // 如果没有存储的版本，从元数据创建原始版本
         if (currentPromptVersions.length === 0 && imgData.metadata) {
@@ -1048,7 +1055,8 @@ const DetailPanel = (() => {
             });
 
             // 只有当前仍展示同一张图片时，才更新右侧面板 UI
-            if (currentImage === targetImage) {
+            // （用 path 比较：Gallery 刷新/按需元数据解析可能重建 imgData 对象，引用比较会失配）
+            if (currentImage && currentImage.path === targetPath) {
                 currentPromptVersions.push(version);
                 currentPromptIndex = currentPromptVersions.length - 1;
                 renderCurrentPrompt();
@@ -1075,12 +1083,10 @@ const DetailPanel = (() => {
     }
 
     function stopGenerate() {
+        // abort 会同步触发 apiFetch 内注册的监听器去取消对应的 Go 层代理请求，
+        // 不再有全局 cancelCurrentRequest（并发时它会误杀别的请求，如批量反推）
         if (generateAbortController) {
             generateAbortController.abort();
-        }
-        // 同时取消 Go 后端的代理请求（Wails 环境）
-        if (typeof ApiService !== 'undefined' && ApiService.cancelCurrentRequest) {
-            ApiService.cancelCurrentRequest();
         }
     }
 
@@ -1567,10 +1573,17 @@ const DetailPanel = (() => {
         // 更新标签选择器
         Sidebar.updateTagSelect();
 
-        // 同步刷新画廊（重新读取数据以更新筛选视图）
+        // ★ 不再无条件刷新画廊：这里每次选图都会调用，而标签/收藏视图的全量重渲染
+        //   只应在标签/收藏数据真正变化后发生（见下方 notifyTagOrFavChanged）。
+    }
+
+    // ★ 标签/收藏数据变化后统一通知：刷新画廊过滤视图 + 通知侧栏与画廊缓存
+    function notifyTagOrFavChanged() {
         if (typeof Gallery !== 'undefined' && Gallery.refreshCurrentFilteredView) {
             Gallery.refreshCurrentFilteredView();
         }
+        window.dispatchEvent(new CustomEvent('tags-changed'));
+        window.dispatchEvent(new CustomEvent('favorites-changed'));
     }
 
     function renderImageTags(tags) {
@@ -1620,9 +1633,8 @@ const DetailPanel = (() => {
                     styleEl.textContent = (typeof WailsBridge !== 'undefined' && WailsBridge.fixRelativeUrls) ? WailsBridge.fixRelativeUrls(scoped) : scoped;
                     styleEl.removeAttribute('data-scope');
                 });
-                inner.querySelectorAll('script').forEach(s => {
-                    try { eval(s.textContent); } catch(e) {}
-                });
+            // ★ 安全：不再 eval HTML 标签中的 <script>（任意代码执行 + 重渲染重复执行泄漏），纯展示定位
+            inner.querySelectorAll('script').forEach(s => s.remove());
                 requestAnimationFrame(() => {
                     if (isFill) {
                         // ★ 填满容器模式：自适应缩放内容到容器内（图片加载后自动重算）
@@ -1651,6 +1663,7 @@ const DetailPanel = (() => {
                     e.stopPropagation();
                     await Storage.removeTagFromImage(currentImage.path, tag.id);
                     await loadTagsAndFavorites(currentImage);
+                    notifyTagOrFavChanged();
                 });
 
                 wrapper.appendChild(htmlBox);
@@ -1696,6 +1709,7 @@ const DetailPanel = (() => {
                     e.stopPropagation();
                     await Storage.removeTagFromImage(currentImage.path, tag.id);
                     await loadTagsAndFavorites(currentImage);
+                    notifyTagOrFavChanged();
                 });
 
                 wrapper.appendChild(remove);
@@ -1758,6 +1772,7 @@ const DetailPanel = (() => {
                     e.stopPropagation();
                     await Storage.removeTagFromImage(currentImage.path, tag.id);
                     await loadTagsAndFavorites(currentImage);
+                    notifyTagOrFavChanged();
                 });
 
                 badge.appendChild(remove);
@@ -1776,6 +1791,7 @@ const DetailPanel = (() => {
 
         await Storage.addTagToImage(currentImage.path, tagId);
         await loadTagsAndFavorites(currentImage);
+        notifyTagOrFavChanged();
         App.showToast(_t('detail.tag_added'), 'success');
     }
 
@@ -1786,11 +1802,30 @@ const DetailPanel = (() => {
         btnToggleFavorite.classList.toggle('btn-danger', isFav);
         App.showToast(isFav ? _t('detail.favorited') : _t('detail.unfavorited'), 'success');
 
-        // 刷新画廊中的收藏图标
-        Gallery.render();
+        // ★ 通知画廊更新收藏缓存与过滤视图（原 render() 全量重绘过重）
+        notifyTagOrFavChanged();
     }
 
     // ==================== 工具函数 ====================
+
+    // ★ 划选自动复制：生成参数/照片信息区域内，鼠标划选文本松开后自动复制选中内容，
+    //   免去"选中后还要按 Ctrl+C"（双击选词同样生效）
+    function initParamAutoCopy() {
+        if (!paramsGrid || initParamAutoCopy._bound) return;
+        initParamAutoCopy._bound = true;
+        document.addEventListener('mouseup', () => {
+            const sel = window.getSelection && window.getSelection();
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+            const anchor = sel.getRangeAt(0).commonAncestorContainer;
+            const el = anchor.nodeType === Node.TEXT_NODE ? anchor.parentElement : anchor;
+            if (!el || !paramsGrid.contains(el)) return;
+            const text = sel.toString().trim();
+            if (!text) return;
+            navigator.clipboard.writeText(text).then(() => {
+                App.showToast(_t('detail.copied'), 'success');
+            }).catch(() => {});
+        });
+    }
 
     function copyToClipboard(text, label) {
         if (!text || text === _t('detail.none') || text === _t('detail.no_prompt')) return;

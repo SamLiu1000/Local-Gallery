@@ -161,6 +161,30 @@ const WailsBridge = (() => {
         return getApp().RemoveImages(ids);
     }
 
+    // 删除图片的磁盘文件并清理图库记录，返回 {success, removed, errors:[完整路径...]}
+    async function removeImageFiles(ids) {
+        if (!isWailsEnv) {
+            throw new Error('浏览器环境不支持删除文件');
+        }
+        return getApp().RemoveImageFiles(ids);
+    }
+
+    // 复制图片文件到目标目录（目标目录须在已导入根目录内），返回 {success, movedCount, errors}
+    async function copyFiles(paths, targetDir) {
+        if (!isWailsEnv) {
+            throw new Error('浏览器环境不支持复制文件');
+        }
+        return getApp().CopyFiles(paths, targetDir);
+    }
+
+    // 移动图片文件到目标目录（目标目录须在已导入根目录内），返回 {success, movedCount, errors}
+    async function moveFiles(paths, targetDir) {
+        if (!isWailsEnv) {
+            throw new Error('浏览器环境不支持移动文件');
+        }
+        return getApp().MoveFiles(paths, targetDir);
+    }
+
     // ==================== 图片数据 ====================
 
     async function getImages(params = {}) {
@@ -392,6 +416,15 @@ const WailsBridge = (() => {
         return getApp().SetFavorite(imagePath, value);
     }
 
+    // 批量设置/取消收藏（单事务，一次 IPC）
+    async function setFavoritesBatch(paths, value) {
+        if (_dataDirSwitching) return _blockedDuringSwitch();
+        if (!isWailsEnv) {
+            throw new Error('浏览器环境不支持批量收藏');
+        }
+        return getApp().SetFavoritesBatch(paths, value);
+    }
+
     async function getAllFavorites() {
         return getApp().GetAllFavorites();
     }
@@ -423,7 +456,22 @@ const WailsBridge = (() => {
             getApp().ProxyRequest({ ...req, id: requestId });
             // 监听事件获取结果
             const eventName = 'proxy:result:' + requestId;
+            let settled = false;
+            // 兜底超时要与请求自带的 timeout（秒，Go 层同源）对齐并留余量，
+            // 否则用户把超时配大后前端会先报"代理请求超时"，且该错误不会被归类为可重试
+            const fallbackMs = ((req.timeout || 120) + 10) * 1000;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                window.runtime.EventsOff(eventName);
+                // 取消 Go 侧 goroutine，避免后端请求继续空跑
+                cancelProxyRequest(requestId);
+                reject(new Error('timeout: 代理请求超时'));
+            }, fallbackMs);
             const handler = (result) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
                 window.runtime.EventsOff(eventName);
                 if (result.error) {
                     reject(new Error(result.error));
@@ -436,11 +484,6 @@ const WailsBridge = (() => {
                 }
             };
             window.runtime.EventsOn(eventName, handler);
-            // 超时保护（120秒）
-            setTimeout(() => {
-                window.runtime.EventsOff(eventName);
-                reject(new Error('代理请求超时'));
-            }, 120000);
         });
     }
 
@@ -877,25 +920,34 @@ const WailsBridge = (() => {
 
     // ==================== Prompt 版本 ====================
 
+    // Go 侧对失败返回 {success:false, error:...} 而非抛错，桥接层统一转成
+    // reject，避免调用方吞掉保存/删除失败（与其他桥接函数的异常风格一致）
+    function unwrapPromptResult(result) {
+        if (result && result.success === false) {
+            throw new Error(result.error || 'Prompt 操作失败');
+        }
+        return result;
+    }
+
     async function addPromptVersion(imagePath, positivePrompt, negativePrompt, source) {
         if (!isWailsEnv) {
             throw new Error('非Wails环境不支持直接添加Prompt版本');
         }
-        return getApp().AddPromptVersion(imagePath, positivePrompt, negativePrompt, source);
+        return unwrapPromptResult(await getApp().AddPromptVersion(imagePath, positivePrompt, negativePrompt, source));
     }
 
     async function getPromptVersions(imagePath) {
         if (!isWailsEnv) {
             throw new Error('非Wails环境不支持直接获取Prompt版本');
         }
-        return getApp().GetPromptVersions(imagePath);
+        return unwrapPromptResult(await getApp().GetPromptVersions(imagePath)) || [];
     }
 
     async function deletePromptVersion(id) {
         if (!isWailsEnv) {
             throw new Error('非Wails环境不支持直接删除Prompt版本');
         }
-        return getApp().DeletePromptVersion(id);
+        return unwrapPromptResult(await getApp().DeletePromptVersion(id));
     }
 
     async function getAllPromptVersions() {
@@ -909,7 +961,11 @@ const WailsBridge = (() => {
         if (!isWailsEnv) {
             throw new Error('非Wails环境不支持直接获取Prompt版本计数');
         }
-        return getApp().GetAllPromptVersionCounts();
+        const result = await getApp().GetAllPromptVersionCounts();
+        if (!result) {
+            throw new Error('获取Prompt版本计数失败（数据库不可用）');
+        }
+        return result;
     }
 
     async function importPromptVersions(versions) {
@@ -1176,6 +1232,9 @@ const WailsBridge = (() => {
         fullRescanFolder,
         removeFolder,
         removeImages,
+        removeImageFiles,
+        copyFiles,
+        moveFiles,
         refresh,
         refreshFolder,
         abandonFolder,
@@ -1210,6 +1269,7 @@ const WailsBridge = (() => {
         importImageTags,
         toggleFavorite,
         setFavorite,
+        setFavoritesBatch,
         getAllFavorites,
         isFavorite,
         proxyRequest,

@@ -294,7 +294,7 @@ const Sidebar = (() => {
         }
 
         // ★ 事件委托：在 folderTree 容器上统一处理点击，不受 refreshFolderTree 重建 DOM 影响
-        folderTree.addEventListener('click', (e) => {
+        folderTree.addEventListener('click', async (e) => {
             if (isEditingFolderOrder) return;
 
             // ★ 拉绳子回家：点击预览文件夹的红色引导线 → 收缩该文件夹并跳转其父文件夹
@@ -320,6 +320,15 @@ const Sidebar = (() => {
             // 文件夹头部 → 选中文件夹
             const header = e.target.closest('.tree-node-header');
             if (header) {
+                // ★ 待执行的复制/移动：点击文件夹 = 选择目标 → 确认后执行
+                if (typeof Gallery !== 'undefined' && Gallery.getPendingFileOp && Gallery.getPendingFileOp()) {
+                    const container = header.closest('.tree-node');
+                    const node = container && container._nodeData;
+                    if (node && node.path && Gallery.confirmPendingFileOp) {
+                        await Gallery.confirmPendingFileOp(node.path);
+                    }
+                    return;
+                }
                 console.log('[Sidebar] 点击文件夹:', header.dataset.path);
                 const container = header.closest('.tree-node');
                 const node = container && container._nodeData;
@@ -338,6 +347,58 @@ const Sidebar = (() => {
                 if (node) showFolderContextMenu(node, e.clientX, e.clientY);
             }
         });
+
+        // ★ 事件委托：把图库中拖拽的图片投放到文件夹 → 移动（默认）/ 复制（Ctrl+拖拽）
+        const clearDropHighlight = () => {
+            folderTree.querySelectorAll('.tree-drop-target').forEach(el => el.classList.remove('tree-drop-target'));
+        };
+        folderTree.addEventListener('dragover', (e) => {
+            const header = e.target.closest('.tree-node-header');
+            if (!header || !e.dataTransfer.types.includes('application/x-lg-image-paths')) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = e.ctrlKey ? 'copy' : 'move';
+            folderTree.querySelectorAll('.tree-drop-target').forEach(el => {
+                if (el !== header) el.classList.remove('tree-drop-target');
+            });
+            header.classList.add('tree-drop-target');
+        });
+        folderTree.addEventListener('dragleave', (e) => {
+            const header = e.target.closest('.tree-node-header');
+            if (header && !header.contains(e.relatedTarget)) {
+                header.classList.remove('tree-drop-target');
+            }
+        });
+        folderTree.addEventListener('drop', async (e) => {
+            const header = e.target.closest('.tree-node-header');
+            clearDropHighlight();
+            if (!header) return;
+            const raw = e.dataTransfer.getData('application/x-lg-image-paths');
+            if (!raw) return;
+            e.preventDefault();
+            let paths;
+            try {
+                paths = JSON.parse(raw);
+            } catch (err) { return; }
+            if (!Array.isArray(paths) || paths.length === 0) return;
+            const container = header.closest('.tree-node');
+            const node = container && container._nodeData;
+            if (!node || !node.path) return;
+            // 以拖拽携带的图片集合为准（拖选区外单卡时只操作那张）
+            if (typeof Gallery !== 'undefined' && Gallery.selectPaths) {
+                Gallery.selectPaths(paths);
+            }
+            try {
+                if (e.ctrlKey) {
+                    await Gallery.batchCopy(node.path);
+                } else {
+                    await Gallery.batchMove(node.path);
+                }
+            } catch (err) {
+                console.error('[Sidebar] 拖放操作失败:', err);
+                App.showToast(t('toast.op_failed') + ': ' + (err.message || err), 'error');
+            }
+        });
+        folderTree.addEventListener('dragend', clearDropHighlight);
 
         // 监听缩略图进度事件，自动刷新导航栏计数。
         // ★ 优化：后端 thumb:progress 携带 folders（folderKey → 新缩略图计数）时，
@@ -550,6 +611,9 @@ const Sidebar = (() => {
             'btnBatchFavorite': 'favorite',
             'btnBatchUnfavorite': 'unfavorite',
             'btnBatchReverse': 'reverse',
+            'btnBatchCopy': 'copy',
+            'btnBatchMove': 'move',
+            'btnBatchDelete': 'delete',
             'btnClearSelection': 'clear'
         };
         if (batchActions) {
@@ -2093,6 +2157,21 @@ const Sidebar = (() => {
                 ? t('ctx.preview_off')
                 : t('ctx.preview_on');
         }
+        // ★ 仅当图库中有选中图片时显示"移动/复制选中图片到此"
+        const hasSelection = typeof Gallery !== 'undefined' && Gallery.getSelectedImages
+            && Gallery.getSelectedImages().length > 0;
+        const selCount = hasSelection ? Gallery.getSelectedImages().length : 0;
+        for (const id of ['ctxMoveSelHere', 'ctxCopySelHere']) {
+            const btn = document.getElementById(id);
+            if (btn) {
+                btn.style.display = hasSelection ? '' : 'none';
+                const label = btn.querySelector('span:last-child');
+                if (label) {
+                    label.textContent = label.textContent
+                        .replace(/\(\d+\)\s*$/, '') + ` (${selCount})`;
+                }
+            }
+        }
         menu.style.display = 'block';
         menu.style.left = x + 'px';
         menu.style.top = y + 'px';
@@ -2121,6 +2200,10 @@ const Sidebar = (() => {
                     await convertFolderToTag(node);
                 } else if (action === 'togglePreview') {
                     toggleFolderPreview(node);
+                } else if (action === 'moveSelHere') {
+                    await Gallery.batchMove(node.path);
+                } else if (action === 'copySelHere') {
+                    await Gallery.batchCopy(node.path);
                 }
             } catch (err) {
                 console.error('[Sidebar] 菜单操作失败:', err);
@@ -3228,11 +3311,14 @@ const Sidebar = (() => {
 
     function getTagDescendantIds(parentId) {
         const ids = [];
+        // ★ visited 集合：parentId 成环时（历史数据/对话框路径曾可造环）防死循环
+        const visited = new Set([parentId]);
         const stack = [parentId];
         while (stack.length) {
             const pid = stack.pop();
             for (const t of tags) {
-                if (t.parentId === pid) {
+                if (t.parentId === pid && !visited.has(t.id)) {
+                    visited.add(t.id);
                     ids.push(t.id);
                     stack.push(t.id);
                 }
@@ -3461,9 +3547,8 @@ const Sidebar = (() => {
                 const scale = Math.min(w / nw, h / nh, 1); // 只缩小不放大
                 inner.style.transform = `scale(${scale})`;
             });
-            inner.querySelectorAll('script').forEach(s => {
-                try { eval(s.textContent); } catch(e) {}
-            });
+            // ★ 安全：不再 eval HTML 标签中的 <script>（任意代码执行 + 重渲染重复执行泄漏），纯展示定位
+            inner.querySelectorAll('script').forEach(s => s.remove());
             item.appendChild(wrapper);
             // Fall through for drag handle + delete btn + click handler below
         } else if (isAvatar) {
@@ -4376,9 +4461,10 @@ const Sidebar = (() => {
             }
         });
 
-        overlay.addEventListener('click', (e) => {
-            if (e.target === overlay) overlay.style.display = 'none';
-        });
+        // 覆盖式赋值：同一时刻只有一个对话框使用 overlay，避免每次打开都叠加监听器
+        overlay.onclick = (e) => {
+        if (e.target === overlay) overlay.style.display = 'none';
+        };
     }
 
     /**
@@ -4860,7 +4946,7 @@ const Sidebar = (() => {
                 var dataUrl = await WailsBridge.pickIconFile();
                 if (!dataUrl) return;
                 selectedIcon = dataUrl;
-                iconInput.value = '${t("sidebar.custom_icon")}';
+                iconInput.value = t('sidebar.custom_icon');
                 iconInput.setAttribute('readonly', 'readonly');
                 updateStylePreview();
             } catch (err) {
@@ -5317,9 +5403,10 @@ const Sidebar = (() => {
         });
 
         // ============ 通用关闭 ============
-        overlay.addEventListener('click', (e) => {
-            if (e.target === overlay) closeDialog();
-        });
+        // 覆盖式赋值：同一时刻只有一个对话框使用 overlay，避免每次打开都叠加监听器
+        overlay.onclick = (e) => {
+        if (e.target === overlay) closeDialog();
+        };
 
         setTimeout(() => nameInput.focus(), 100);
     }
@@ -5589,17 +5676,20 @@ const Sidebar = (() => {
         // ============ 填充父标签下拉 ============
         const editParentSelect = document.getElementById('editTagParent');
         if (editParentSelect && tags.length > 0) {
-            const buildParentOptions = (tagList, indent = 0, excludeId = '') => {
+            // ★ 排除自己及全部后代：选后代作父标签会成环，遍历时死循环
+            const bannedIds = new Set([tag.id, ...getTagDescendantIds(tag.id)]);
+            const buildParentOptions = (tagList, indent = 0, visited = new Set()) => {
                 let html = '';
                 for (const t of tagList) {
-                    if (t.id === excludeId) continue; // 不能选自己
+                    if (bannedIds.has(t.id) || visited.has(t.id)) continue; // 排除禁选 + 环保护
+                    visited.add(t.id);
                     html += `<option value="${t.id}"${t.id === (tag.parentId || '') ? ' selected' : ''}>${'　'.repeat(indent)}${indent > 0 ? '└ ' : ''}${escapeHtmlSidebar(t.name)}</option>`;
                     const children = tags.filter(c => c.parentId === t.id);
-                    if (children.length) html += buildParentOptions(children, indent + 1, excludeId);
+                    if (children.length) html += buildParentOptions(children, indent + 1, visited);
                 }
                 return html;
             };
-            editParentSelect.innerHTML = `<option value="">${t("sidebar.no_parent_root")}</option>` + buildParentOptions(tags.filter(t => !t.parentId), 0, tag.id);
+            editParentSelect.innerHTML = `<option value="">${t("sidebar.no_parent_root")}</option>` + buildParentOptions(tags.filter(t => !t.parentId || !bannedIds.has(t.parentId)), 0);
         }
 
         // ============ Type toggle ============
@@ -5826,12 +5916,20 @@ const Sidebar = (() => {
             selectedIcon = editIconInput.value;
             updateStylePreview();
         });
-        // Close picker on outside click
-        document.addEventListener('click', function closeEditIconPicker(e) {
-            if (editIconPicker && !editIconPicker.parentNode.contains(e.target)) {
+        // Close picker on outside click(★ 挂在 document 上但只保留一个引用,关闭时移除,防泄漏)
+        const closeEditIconPicker = (e) => {
+            if (editIconPicker && editIconPicker.style.display !== 'none' &&
+                !editIconPicker.contains(e.target) && e.target !== editIconInput) {
                 editIconPicker.style.display = 'none';
             }
-        });
+        };
+        document.addEventListener('click', closeEditIconPicker);
+        const _editOverlay = document.getElementById('modalOverlay');
+        if (_editOverlay) {
+            _editOverlay.addEventListener('click', () => {
+                document.removeEventListener('click', closeEditIconPicker);
+            }, { once: true });
+        }
 
         // File picker button — select SVG/ICO from filesystem
         document.getElementById('btnEditIconFile').addEventListener('click', async function(e) {
@@ -5840,7 +5938,7 @@ const Sidebar = (() => {
                 var dataUrl = await WailsBridge.pickIconFile();
                 if (!dataUrl) return;
                 selectedIcon = dataUrl;
-                editIconInput.value = '${t("sidebar.custom_icon")}';
+                editIconInput.value = t('sidebar.custom_icon');
                 editIconInput.setAttribute('readonly', 'readonly');
                 updateStylePreview();
             } catch (err) {
@@ -6166,9 +6264,10 @@ const Sidebar = (() => {
         content.querySelectorAll('.btn-cancel-dialog').forEach(btn => {
             btn.addEventListener('click', () => closeDialog());
         });
-        overlay.addEventListener('click', (e) => {
-            if (e.target === overlay) closeDialog();
-        });
+        // 覆盖式赋值：同一时刻只有一个对话框使用 overlay，避免每次打开都叠加监听器
+        overlay.onclick = (e) => {
+        if (e.target === overlay) closeDialog();
+        };
 
         // ============ HTML code live preview ============
         const editHtmlCodeEl = document.getElementById('editHtmlCode');
@@ -6350,9 +6449,8 @@ const Sidebar = (() => {
                 ? WailsBridge.fixRelativeUrls(scoped) : scoped;
             styleEl.removeAttribute('data-scope');
         });
-        inner.querySelectorAll('script').forEach(s => {
-            try { eval(s.textContent); } catch (_) {}
-        });
+        // ★ 安全：不执行 HTML 标签中的 <script>，纯展示定位
+        inner.querySelectorAll('script').forEach(s => s.remove());
         if (fillMode) {
             // ★ 填满容器模式：自适应缩放内容到预览框内，并等图片/字体加载完成后自动重算
             requestAnimationFrame(() => {
@@ -6394,7 +6492,8 @@ const Sidebar = (() => {
     function escapeHtmlSidebar(str) {
         const div = document.createElement('div');
         div.textContent = str;
-        return div.innerHTML;
+        // ★ 补转义引号:该函数也用于 value="..." 属性上下文,只转义 &<> 会被 " 逃逸
+        return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     // ==================== Folder Drag Engine (Ghost Placeholder) ====================
@@ -7770,6 +7869,10 @@ const Sidebar = (() => {
         hideBatchActions,
         updateTagSelect,
         switchTab,
+        setFavoritesChecked: (checked) => {
+            // ★ 视图切到文件夹/标签/搜索时由 Gallery 反向同步勾选状态（原来只单向绑定）
+            if (filterFavorites) filterFavorites.checked = !!checked;
+        },
         navigateToFolder,
         _updateFolderCounts,
         _updateSingleFolderCount,

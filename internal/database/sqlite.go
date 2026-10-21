@@ -1373,6 +1373,35 @@ func (idb *ImageDB) BatchAddPromptVersions(versions []PromptVersion) error {
 	return tx.Commit()
 }
 
+// MovePromptVersionsPath 图片文件移动后，把提示词版本记录迁移到新路径
+func (idb *ImageDB) MovePromptVersionsPath(oldPath, newPath string) error {
+	idb.mu.Lock()
+	defer idb.mu.Unlock()
+	_, err := idb.db.Exec("UPDATE prompt_versions SET image_path = ? WHERE image_path = ?", newPath, oldPath)
+	return err
+}
+
+// CopyPromptVersionsPath 图片文件复制后，把源路径的提示词版本复制到新路径。
+// 新记录 ID 用随机 blob 生成，避免与源记录/并发写入撞主键。
+func (idb *ImageDB) CopyPromptVersionsPath(oldPath, newPath string) error {
+	idb.mu.Lock()
+	defer idb.mu.Unlock()
+	_, err := idb.db.Exec(`
+		INSERT INTO prompt_versions(id, image_path, positive_prompt, negative_prompt, source, created_at)
+		SELECT 'pv_' || lower(hex(randomblob(16))), ?, positive_prompt, negative_prompt, source, created_at
+		FROM prompt_versions WHERE image_path = ?
+	`, newPath, oldPath)
+	return err
+}
+
+// DeletePromptVersionsByPath 删除某图片路径的全部提示词版本（图片文件被删除时调用）
+func (idb *ImageDB) DeletePromptVersionsByPath(imagePath string) error {
+	idb.mu.Lock()
+	defer idb.mu.Unlock()
+	_, err := idb.db.Exec("DELETE FROM prompt_versions WHERE image_path = ?", imagePath)
+	return err
+}
+
 func (idb *ImageDB) Close() error {
 	idb.mu.Lock()
 	defer idb.mu.Unlock()

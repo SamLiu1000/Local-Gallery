@@ -955,11 +955,32 @@ const App = (() => {
             case 'reverse':
                 Gallery.startBatchReverse();
                 break;
+            case 'copy':
+            case 'move': {
+                const mode = action; // 'copy' | 'move'
+                if (Gallery.getSelectedImages && Gallery.getSelectedImages().length === 0) {
+                    showToast(t('toast.select_image_first'), 'warning');
+                    break;
+                }
+                // 再次点击同一按钮 = 取消待选状态
+                if (Gallery.getPendingFileOp && Gallery.getPendingFileOp() === mode) {
+                    Gallery.clearPendingFileOp();
+                    showToast(t('batch.pick_target_cancel'), 'info');
+                    break;
+                }
+                Gallery.setPendingFileOp(mode);
+                showToast(t('batch.pick_target_hint'), 'info');
+                break;
+            }
+            case 'delete':
+                await Gallery.batchDelete();
+                break;
             case 'clear':
                 Gallery.clearSelection();
                 break;
         }
     }
+
 
     async function showBatchTagDialog() {
         const tags = await Storage.getAllTags();
@@ -1006,11 +1027,12 @@ const App = (() => {
             }
         });
 
-        overlay.addEventListener('click', (e) => {
+        // 覆盖式赋值：同一时刻只有一个对话框使用 overlay，避免每次打开都叠加监听器
+        overlay.onclick = (e) => {
             if (e.target === overlay) {
                 overlay.style.display = 'none';
             }
-        });
+        };
     }
 
     async function showBatchUntagDialog() {
@@ -1058,11 +1080,12 @@ const App = (() => {
             }
         });
 
-        overlay.addEventListener('click', (e) => {
+        // 覆盖式赋值：同一时刻只有一个对话框使用 overlay，避免每次打开都叠加监听器
+        overlay.onclick = (e) => {
             if (e.target === overlay) {
                 overlay.style.display = 'none';
             }
-        });
+        };
     }
 
     // ==================== Toast 通知 ====================

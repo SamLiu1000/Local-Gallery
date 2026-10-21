@@ -74,7 +74,7 @@ type App struct {
 	indexingRoots   map[string]context.CancelFunc
 	indexingRootsMu sync.Mutex
 
-	proxyCancels  map[string]context.CancelFunc
+	proxyCancels  map[string]*proxyCancelEntry
 	proxyCancelMu sync.Mutex
 	mu            sync.RWMutex
 
@@ -106,7 +106,7 @@ func NewApp(userDataDir, defaultUserDataDir string) *App {
 		userDataFile:       filepath.Join(userDataDir, "user-data.json"),
 		windowStateFile:    filepath.Join(userDataDir, "window-state.json"),
 		scanningRoots:      make(map[string]bool),
-		proxyCancels:       make(map[string]context.CancelFunc),
+		proxyCancels:       make(map[string]*proxyCancelEntry),
 		indexingRoots:      make(map[string]context.CancelFunc),
 		previewCache:       make(map[string][]FolderPreview),
 		dirMtimes:          loadDirMtimes(filepath.Join(userDataDir, dirMtimesFileName)),
@@ -410,7 +410,7 @@ func (a *App) resolveImagePath(imageID string) string {
 func (a *App) GetThumbBaseURL2() string       { return a.thumbBaseURL2 }
 func (a *App) GetImageBaseURL() string        { return a.imageBaseURL }
 func (a *App) SetContext(ctx context.Context) { a.ctx = ctx }
-func (a *App) GetAppVersion() string          { return "1.0.0-wails" }
+func (a *App) GetAppVersion() string          { return "1.0.8-wails" }
 
 func (a *App) SelectFolder() (string, error) {
 	return wailsruntime.OpenDirectoryDialog(a.ctx, wailsruntime.OpenDialogOptions{Title: "选择图片文件夹"})
@@ -447,6 +447,10 @@ func (a *App) OpenFileLocation(filePath string) error {
 	}
 	switch goruntime.GOOS {
 	case "windows":
+		// 优先 Shell API：explorer /select 在文件夹首次打开时经常丢高亮（第二次才选中）
+		if err := a.openFolderAndSelect(filePath); err == nil {
+			return nil
+		}
 		return exec.Command("explorer", "/select,", filePath).Start()
 	case "darwin":
 		return exec.Command("open", "-R", filePath).Start()
@@ -909,11 +913,19 @@ func (a *App) getDBRootsForDiag() []string {
 	return paths
 }
 
-// RemoveImages 批量删除图片（从缩略图缓存、数据库中移除）
+// RemoveImages 批量删除图片（从缩略图缓存、数据库中移除，不动磁盘文件）
 // ★ M2：不再操作内存索引，删除后按受影响根目录校准 folders 计数。
 func (a *App) RemoveImages(ids []string) map[string]interface{} {
+	a.removeImagesInternal(ids)
+	fmt.Printf("[RemoveImages] 已删除 %d 张图片\n", len(ids))
+	return map[string]interface{}{"success": true, "removed": len(ids)}
+}
+
+// removeImagesInternal 清理缩略图与数据库记录（不含磁盘文件、不含用户数据），
+// 供 RemoveImages（仅移除索引）与 RemoveImageFiles（连文件一起删）复用
+func (a *App) removeImagesInternal(ids []string) {
 	if len(ids) == 0 {
-		return map[string]interface{}{"success": true, "removed": 0}
+		return
 	}
 
 	// 收集受影响的根目录（删除后校准计数用）
@@ -945,8 +957,6 @@ func (a *App) RemoveImages(ids []string) map[string]interface{} {
 
 	a.invalidatePreviewCache()
 	a.invalidateParamTags()
-	fmt.Printf("[RemoveImages] 已删除 %d 张图片\n", len(ids))
-	return map[string]interface{}{"success": true, "removed": len(ids)}
 }
 
 func (a *App) Refresh() (result *ScanResult) {
@@ -1947,41 +1957,52 @@ func allCollectionsEmpty(data map[string]interface{}) bool {
 	return true
 }
 
-// syncFavoritesToDB 将前端传来的 favorites 数据同步到 SQLite
+// syncFavoritesToDB 将前端传来的 favorites 数据同步到 SQLite。
+// ★ diff 同步：删除 SQLite 中有而数据里没有的，补上数据里有而 SQLite 没有的。
+//   原"只增不删"的实现会让已取消的收藏在每次防抖保存时复活。
 func (a *App) syncFavoritesToDB(v interface{}) {
 	paths, ok := v.([]interface{})
 	if !ok {
 		return
 	}
-	existing, _ := a.userDataDB.GetAllFavorites()
-	existSet := make(map[string]bool, len(existing))
-	for _, p := range existing {
-		existSet[p] = true
-	}
-	now := time.Now().Format(time.RFC3339)
+	incoming := make(map[string]bool, len(paths))
 	for _, item := range paths {
 		p, ok := item.(string)
-		if !ok {
+		if !ok || p == "" {
 			continue
 		}
-		if !existSet[p] {
+		incoming[p] = true
+	}
+	existing, _ := a.userDataDB.GetAllFavorites()
+	now := time.Now().Format(time.RFC3339)
+	// 删除差集：SQLite 有、数据没有
+	for _, p := range existing {
+		if !incoming[p] {
+			_ = a.userDataDB.RemoveFavorite(p)
+		}
+	}
+	// 补新增
+	for p := range incoming {
+		existSet := false
+		for _, ep := range existing {
+			if ep == p {
+				existSet = true
+				break
+			}
+		}
+		if !existSet {
 			a.userDataDB.AddFavorite(p, now)
 		}
 	}
 }
 
-// syncImageTagsToDB 将前端传来的 imageTags 数据同步到 SQLite
+// syncImageTagsToDB 将前端传来的 imageTags 数据同步到 SQLite（diff：删差集 + 补新增）
 func (a *App) syncImageTagsToDB(v interface{}) {
 	items, ok := v.([]interface{})
 	if !ok {
 		return
 	}
-	existing, _ := a.userDataDB.GetAllImageTags()
-	existSet := make(map[string]bool, len(existing))
-	for _, it := range existing {
-		existSet[it.ImagePath+"::"+it.TagID] = true
-	}
-	now := time.Now().Format(time.RFC3339)
+	incoming := make(map[string]string, len(items)) // "path::tagId" -> path
 	for _, item := range items {
 		m, ok := item.(map[string]interface{})
 		if !ok {
@@ -1992,10 +2013,20 @@ func (a *App) syncImageTagsToDB(v interface{}) {
 		if imagePath == "" || tagID == "" {
 			continue
 		}
-		key := imagePath + "::" + tagID
-		if !existSet[key] {
-			a.userDataDB.AddImageTag(imagePath, tagID, now)
+		incoming[imagePath+"::"+tagID] = imagePath
+	}
+	existing, _ := a.userDataDB.GetAllImageTags()
+	now := time.Now().Format(time.RFC3339)
+	// 删除差集：SQLite 有、数据没有
+	for _, it := range existing {
+		if _, ok := incoming[it.ImagePath+"::"+it.TagID]; !ok {
+			_ = a.userDataDB.RemoveImageTag(it.ImagePath, it.TagID)
 		}
+	}
+	// 补新增
+	for key, imagePath := range incoming {
+		tagID := key[len(imagePath)+2:]
+		a.userDataDB.AddImageTag(imagePath, tagID, now) // INSERT OR IGNORE，已有即跳过
 	}
 }
 
@@ -2297,6 +2328,18 @@ func (a *App) ToggleFavorite(imagePath string) map[string]interface{} {
 }
 
 // SetFavorite 设置收藏状态
+// SetFavoritesBatch 批量设置/取消收藏（单事务，避免前端逐张 IPC）
+func (a *App) SetFavoritesBatch(paths []string, value bool) map[string]interface{} {
+	if a.userDataDB == nil {
+		return map[string]interface{}{"success": false, "error": "数据库未初始化"}
+	}
+	if err := a.userDataDB.SetFavoritesBatch(paths, value); err != nil {
+		return map[string]interface{}{"success": false, "error": err.Error()}
+	}
+	a.invalidateParamTags()
+	return map[string]interface{}{"success": true, "count": len(paths)}
+}
+
 func (a *App) SetFavorite(imagePath string, value bool) map[string]interface{} {
 	if a.userDataDB == nil {
 		return map[string]interface{}{"success": false, "error": "数据库未初始化"}
@@ -2354,25 +2397,51 @@ type ProxyRequestArgs struct {
 	Timeout int `json:"timeout,omitempty"`
 }
 
+// proxyCancelEntry 保存每个代理请求的取消函数与代际号；goroutine 清理时
+// 校验代际号，防止旧请求误删同 ID 新请求的条目
+type proxyCancelEntry struct {
+	cancel context.CancelFunc
+	gen    uint64
+}
+
+var proxyCancelGen uint64 // 原子递增的请求代际号
+
+// proxyURLError 检查请求 URL 的 scheme 是否允许
+func proxyURLError(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return true
+	}
+	return u.Scheme != "http" && u.Scheme != "https"
+}
+
 func (a *App) ProxyRequest(req *ProxyRequestArgs) map[string]interface{} {
 	if req.ID == "" || req.URL == "" {
 		return map[string]interface{}{"success": false, "error": "缺少必要参数"}
 	}
+	if proxyURLError(req.URL) {
+		return map[string]interface{}{"success": false, "error": "不支持的请求协议（仅允许 http/https）"}
+	}
 	// 取消同 ID 的旧请求
 	a.proxyCancelMu.Lock()
-	if cancel, ok := a.proxyCancels[req.ID]; ok {
-		cancel()
+	if entry, ok := a.proxyCancels[req.ID]; ok {
+		entry.cancel()
 		delete(a.proxyCancels, req.ID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a.proxyCancels[req.ID] = cancel
+	myGen := atomic.AddUint64(&proxyCancelGen, 1)
+	a.proxyCancels[req.ID] = &proxyCancelEntry{cancel: cancel, gen: myGen}
 	a.proxyCancelMu.Unlock()
 
 	go func() {
 		defer func() {
 			a.proxyCancelMu.Lock()
-			delete(a.proxyCancels, req.ID)
+			// 只有 map 中仍是本次请求的条目（代际号一致）才删除，避免误删同 ID 的后发请求
+			if entry, ok := a.proxyCancels[req.ID]; ok && entry.gen == myGen {
+				delete(a.proxyCancels, req.ID)
+			}
 			a.proxyCancelMu.Unlock()
+			cancel() // 释放 ctx 资源（正常完成时无副作用）
 		}()
 
 		method := req.Method
@@ -2410,6 +2479,11 @@ func (a *App) ProxyRequest(req *ProxyRequestArgs) map[string]interface{} {
 		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
+			// 用户主动取消：回发规范化标记，前端据此识别为"已取消"而非网络错误
+			if ctx.Err() != nil {
+				a.emitProxyResult(req.ID, map[string]interface{}{"error": "canceled"})
+				return
+			}
 			a.emitProxyResult(req.ID, map[string]interface{}{"error": err.Error()})
 			return
 		}
@@ -2437,8 +2511,8 @@ func (a *App) ProxyRequest(req *ProxyRequestArgs) map[string]interface{} {
 func (a *App) CancelProxyRequest(requestID string) {
 	a.proxyCancelMu.Lock()
 	defer a.proxyCancelMu.Unlock()
-	if cancel, ok := a.proxyCancels[requestID]; ok {
-		cancel()
+	if entry, ok := a.proxyCancels[requestID]; ok {
+		entry.cancel()
 		delete(a.proxyCancels, requestID)
 	}
 }

@@ -1,10 +1,23 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"local-gallery/internal/database"
 	"time"
 )
+
+// newPromptVersionID 生成 "pv_<时间戳>_<16字节随机hex>"。
+// 原实现第二个分量取自同一时刻的纳秒取模，几乎不增加熵，批量写入时可能撞主键。
+func newPromptVersionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// 随机源失败时退回旧方案（时间戳 + 纳秒低位）
+		return fmt.Sprintf("pv_%d_%06d", time.Now().UnixNano(), time.Now().Nanosecond()%1000000)
+	}
+	return fmt.Sprintf("pv_%d_%s", time.Now().UnixNano(), hex.EncodeToString(b[:]))
+}
 
 // ==================== Prompt 版本操作（SQLite 后端） ====================
 
@@ -14,7 +27,7 @@ func (a *App) AddPromptVersion(imagePath, positivePrompt, negativePrompt, source
 		return map[string]interface{}{"success": false, "error": "数据库不可用"}
 	}
 	v := &database.PromptVersion{
-		ID:             "pv_" + fmt.Sprintf("%d", time.Now().UnixNano()) + "_" + fmt.Sprintf("%06d", time.Now().Nanosecond()%1000000),
+		ID:             newPromptVersionID(),
 		ImagePath:      imagePath,
 		PositivePrompt: positivePrompt,
 		NegativePrompt: negativePrompt,

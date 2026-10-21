@@ -46,6 +46,9 @@ func (a *App) startLANServerWithPort(port int) {
 	mux.HandleFunc("/api/images-by-paths", a.handleLANGetImagesByPaths)
 	mux.HandleFunc("/api/roots", a.handleLANGetRoots)
 	mux.HandleFunc("/api/full-rescan", a.handleLANFullRescanFolder)
+	// ★ 定位文件（手机/浏览器端详情面板按钮）：wails-bridge 非 Wails 环境走此路由，
+	//   此前缺失导致 LAN 模式下"定位文件"404 无响应
+	mux.HandleFunc("/api/open-file", a.handleLANOpenFile)
 	mux.HandleFunc("/api/user-data/", a.handleLANUserData)
 
 	// ★ 元数据解析（手机端信息面板需要：prompt/参数/原始元数据）
@@ -324,6 +327,41 @@ func (a *App) handleLANFullRescanFolder(w http.ResponseWriter, r *http.Request) 
 	}
 	result := a.FullRescanFolder(body.Path)
 	json.NewEncoder(w).Encode(result)
+}
+
+// handleLANOpenFile 定位文件：POST JSON {id}。id 优先按图片 ID 解析，
+// 兼容前端直接传完整路径的情况（detail.js 的 openFileLocation 传的就是 path）。
+// 注意：文件在服务器本机，定位会在服务器上打开资源管理器。
+func (a *App) handleLANOpenFile(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if r.Method != "POST" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "无效请求体"})
+		return
+	}
+	path := a.imageDB.GetImagePath(body.ID)
+	if path == "" {
+		// 非 ID → 当作路径处理（前端 bridge 直接传的是 path）
+		if _, err := os.Stat(body.ID); err == nil {
+			path = body.ID
+		}
+	}
+	if path == "" {
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "未找到对应文件"})
+		return
+	}
+	if err := a.OpenFileLocation(path); err != nil {
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": err.Error()})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 }
 
 func parseIntParam(s string, defaultVal int) int {

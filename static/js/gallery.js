@@ -185,6 +185,136 @@ const Gallery = (() => {
     let batchFailed = 0;
     let batchTotal = 0;
     let batchResolve = null; // Promise resolve for pause wait
+    let batchAbortController = null; // 批量反推取消控制器（停止时中断在飞的 API 请求）
+    let batchHideTimer = null;       // 进度条延迟隐藏定时器（新任务启动时先清除）
+
+    // 内部退出编辑模式（App 对象上没有 setEditMode，必须走本模块）
+    function exitEditMode() {
+        if (!isEditMode) return;
+        isEditMode = false;
+        clearSelection();
+        if (onEditModeChange) onEditModeChange(false);
+    }
+
+    // ★ 待执行的文件操作（'copy' | 'move' | null）：
+    //   点击批量"复制到/移动到"按钮后进入待选状态，用户在左侧导航栏点目标文件夹 → 确认 → 执行
+    let pendingFileOp = null;
+
+    function setPendingFileOp(mode) {
+        pendingFileOp = mode;
+        document.body.classList.add('file-op-pending');
+        updatePendingOpButtons();
+    }
+
+    function clearPendingFileOp() {
+        pendingFileOp = null;
+        document.body.classList.remove('file-op-pending');
+        updatePendingOpButtons();
+    }
+
+    function getPendingFileOp() {
+        return pendingFileOp;
+    }
+
+    function updatePendingOpButtons() {
+        const btnCopy = document.getElementById('btnBatchCopy');
+        const btnMove = document.getElementById('btnBatchMove');
+        if (btnCopy) btnCopy.classList.toggle('btn-accent', pendingFileOp === 'copy');
+        if (btnMove) btnMove.classList.toggle('btn-accent', pendingFileOp === 'move');
+    }
+
+    // 在左侧导航栏选中目标文件夹后调用：确认后执行挂起的复制/移动
+    async function confirmPendingFileOp(targetPath) {
+        const mode = pendingFileOp;
+        if (!mode) return;
+        const selected = getSelectedImages();
+        if (selected.length === 0) {
+            clearPendingFileOp();
+            return;
+        }
+        const folderName = String(targetPath).split(/[\\/]/).pop() || targetPath;
+        const ok = confirm(
+            (mode === 'move' ? t('batch.confirm_move_to') : t('batch.confirm_copy_to'))
+                .replace('{n}', selected.length)
+                .replace('{folder}', folderName)
+        );
+        if (!ok) return; // 取消后保持待选状态，可继续选择其他文件夹
+        clearPendingFileOp();
+        if (mode === 'move') {
+            await batchMove(targetPath);
+        } else {
+            await batchCopy(targetPath);
+        }
+    }
+
+    // Esc 退出待选状态
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && pendingFileOp) {
+            clearPendingFileOp();
+        }
+    });
+
+    // ==================== 文件操作后的实时刷新 ====================
+
+    // 从后端重拉一个文件夹（含子树）并替换内存中的对应数据
+    async function reloadFolderIntoMemory(folderPath) {
+        const normalized = String(folderPath || '').replace(/\\/g, '/');
+        if (!normalized) return;
+        try {
+            const result = await loadImagesFromServer(normalized, 0, 999999);
+            const fresh = result.images || [];
+            // 移除该文件夹子树下的旧数据
+            images = images.filter(img => {
+                if (!img._fromServer) return true;
+                const k = imageFolderKey(img);
+                return !(k === normalized || k.startsWith(normalized + '/'));
+            });
+            // 合并新数据（去重）
+            const existIDs = new Set(images.map(i => i.id));
+            for (const im of fresh) {
+                if (im.id && !existIDs.has(im.id)) images.push(im);
+            }
+            folderCacheMeta[normalized] = { total: result.total || fresh.length };
+        } catch (err) {
+            console.warn('[Gallery] 刷新文件夹数据失败:', normalized, err);
+        }
+    }
+
+    // 按当前视图重新渲染（复用各布局的分渲染逻辑）
+    function rerenderCurrentView() {
+        if (currentTagFilter || currentFavoriteFilter) {
+            refreshCurrentFilteredView();
+            return;
+        }
+        applyCurrentFilter({ includeDescendants: true });
+        sortImages();
+        const displayImages = isFilteringActive ? filteredImages : images;
+        if (displayImages.length > 100) {
+            if (currentLayout === 'masonry') {
+                renderMasonry(displayImages);
+            } else if (currentLayout === 'pinterest') {
+                renderPinterest(displayImages);
+            } else if (currentLayout === 'list') {
+                renderList(displayImages);
+            } else {
+                progressiveRender(displayImages);
+            }
+        } else {
+            render();
+        }
+        updateImageCount();
+    }
+
+    // 文件操作（移动/复制/删除）完成后调用：重拉受影响文件夹并实时刷新当前视图
+    async function refreshAfterFileOp(affectedFolders) {
+        const folders = [...new Set((affectedFolders || []).filter(Boolean).map(f => String(f).replace(/\\/g, '/')))];
+        for (const f of folders) {
+            await reloadFolderIntoMemory(f);
+        }
+        invalidatePathIndex();
+        images = _dedupImages(images);
+        rerenderCurrentView();
+    }
 
     const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.avif', '.svg']);
     const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mkv']);
@@ -591,6 +721,14 @@ const Gallery = (() => {
             clearTimeout(_tagRenderTimer);
             _tagRenderTimer = setTimeout(() => render(), 80);
         });
+
+        // ★ 详情面板增删收藏后：同步收藏缓存并轻量重绘（防抖合并）
+        let _favRenderTimer = null;
+        window.addEventListener('favorites-changed', () => {
+            favoriteCacheDirty = true;
+            clearTimeout(_favRenderTimer);
+            _favRenderTimer = setTimeout(() => render(), 80);
+        });
     }
 
     function bindEvents() {
@@ -908,7 +1046,8 @@ const Gallery = (() => {
                 e.preventDefault();
                 selectAll();
             }
-            if (e.key === 'Escape') {
+            if (e.key === 'Escape' && !isEditMode) {
+                // 编辑模式下由 app.js 的全局 Esc 监听器统一退出，避免双路径重复清理
                 clearSelection();
             }
         });
@@ -1217,9 +1356,10 @@ const Gallery = (() => {
         const close = () => { overlay.style.display = 'none'; };
 
         document.getElementById('btnCloseInertia').addEventListener('click', close);
-        overlay.addEventListener('click', (e) => {
-            if (e.target === overlay) close();
-        });
+        // 覆盖式赋值：同一时刻只有一个对话框使用 overlay，避免每次打开都叠加监听器
+        overlay.onclick = (e) => {
+        if (e.target === overlay) close();
+        };
 
         const slider = document.getElementById('ipPower');
         const numInput = document.getElementById('ipPowerNum');
@@ -2198,7 +2338,24 @@ const Gallery = (() => {
         images = _dedupImages(images);
 
         if (!currentFolderFilter) {
-            // ★ 无过滤时直接引用原数组（避免复制）
+            // ★ 收藏/标签维度过滤：原实现直接 filteredImages = images（全库），
+            //   收藏视图里任何路径调到这里都会放出未收藏的图片
+            if (currentFavoriteFilter) {
+                const pathSet = new Set(favPaths);
+                filteredImages = images.filter(img => pathSet.has(img.path));
+                return;
+            }
+            if (currentTagFilter && tagPaths.length > 0) {
+                const pathSet = new Set(tagPaths);
+                // ★ 标签视图内勾选"仅显示收藏":与收藏集合取交集
+                if (tagViewFavOnly) {
+                    filteredImages = images.filter(img => pathSet.has(img.path) && favoriteCache.has(img.path));
+                } else {
+                    filteredImages = images.filter(img => pathSet.has(img.path));
+                }
+                return;
+            }
+            // 真正的全量视图：直接引用原数组（避免复制）
             filteredImages = images;
             return;
         }
@@ -2267,7 +2424,9 @@ const Gallery = (() => {
                 return;
             }
             const pathSet = new Set(taggedPaths);
-            filteredImages = images.filter(img => pathSet.has(img.path));
+            filteredImages = tagViewFavOnly
+                ? images.filter(img => pathSet.has(img.path) && favoriteCache.has(img.path))
+                : images.filter(img => pathSet.has(img.path));
             sortImages();
             if (filteredImages.length > 100) {
                 if (currentLayout === 'masonry') {
@@ -2283,9 +2442,14 @@ const Gallery = (() => {
                 render();
             }
         } else if (currentFavoriteFilter) {
-            const favPaths = await Storage.getAllFavorites();
-            const pathSet = new Set(favPaths);
-            filteredImages = images.filter(img => pathSet.has(img.path));
+            const favPathList = await Storage.getAllFavorites();
+            // ★ 同步模块级收藏分页状态:原实现用局部变量遮蔽了 favPaths,
+            //   分页变量停留旧快照,滚动增量加载会把已取消的收藏再次拉进视图
+            favPaths = favPathList;
+            favLoadTotal = favPaths.length;
+            if (favLoadOffset > favLoadTotal) favLoadOffset = favLoadTotal;
+            // 过滤统一走 applyCurrentFilter(内含收藏维度处理)
+            applyCurrentFilter();
             sortImages();
             if (filteredImages.length > 100) {
                 if (currentLayout === 'masonry') {
@@ -2917,6 +3081,9 @@ const Gallery = (() => {
     }
 
     async function filterByFolder(folderPath, folderName, options = {}) {
+        favViewReturnState = null; // 手动导航作废收藏视图恢复快照
+        tagViewFavOnly = false;
+        suppressEmptyRestore = false; // 主动浏览即解除空白占位抑制
         const includeDescendants = options.includeDescendants !== false;
         const forceRefresh = options.forceRefresh || false;
         trace('[filterByFolder] 进入 folderPath=', folderPath, 'forceRefresh=', forceRefresh, 'includeDescendants=', includeDescendants, 'images=', images.length, 'folderCacheMetaKeys=', Object.keys(folderCacheMeta).length);
@@ -2925,6 +3092,8 @@ const Gallery = (() => {
         abortFolderSwitch();
         // 取消正在进行的渐进渲染
         cancelProgressiveRender();
+        // ★ 离开文件夹标签视图:清掉附加图片,防止混入文件夹视图
+        removeFolderTagExtraImages();
 
         // ★ 问题一修复：切换文件夹时强制重置渲染状态
         renderedRange = { start: -1, end: -1 };
@@ -2940,6 +3109,7 @@ const Gallery = (() => {
         currentFolderFilter = folderPath || null;
         currentTagFilter = null;
         currentFavoriteFilter = false;
+        if (typeof Sidebar !== 'undefined' && Sidebar.setFavoritesChecked) Sidebar.setFavoritesChecked(false);
         isFilteringActive = !!currentFolderFilter;
         // ★ 离开文件夹标签视图时清除附加图片集合（导航栏点文件夹时不应残留标签附加图）
         folderTagExtraPaths = null;
@@ -3303,7 +3473,21 @@ const Gallery = (() => {
         clearSelection();
     }
 
+    // ★ 标签/收藏视图竞态令牌:await 期间用户切走视图时,旧续体放弃渲染
+    let tagViewSeq = 0;
+
+    // 移除文件夹标签视图的"附加图片"(手动打标签但不在文件夹内的图),
+    // 避免它们永久混入 images 全集(全量视图/其它过滤视图不该看到)
+    function removeFolderTagExtraImages() {
+        if (images.some(img => img._folderTagExtra)) {
+            images = images.filter(img => !img._folderTagExtra);
+            invalidatePathIndex();
+        }
+    }
+
     async function filterByTag(tagId) {
+        favViewReturnState = null; // 手动导航作废收藏视图恢复快照
+        tagViewFavOnly = false;
         // ★ 修复：进入标签视图前中断进行中的文件夹加载，
         //   否则旧 filterByFolder 续体会在标签视图上渲染文件夹内容（显示错乱）
         abortFolderSwitch();
@@ -3311,6 +3495,7 @@ const Gallery = (() => {
 
         currentTagFilter = tagId;
         currentFavoriteFilter = false;
+        if (typeof Sidebar !== 'undefined' && Sidebar.setFavoritesChecked) Sidebar.setFavoritesChecked(false);
         currentFolderFilter = null;
         isFilteringActive = true;
         // ★ 进入标签视图时清掉上一个视图可能残留的"加载更多"指示器 / 加载态
@@ -3325,8 +3510,12 @@ const Gallery = (() => {
         if (galleryScroll) galleryScroll.scrollTop = 0;
         renderedRange = { start: -1, end: -1 };
 
+        const mySeq = ++tagViewSeq;
+        const stale = () => mySeq !== tagViewSeq;
+
         try {
             const taggedPaths = await Storage.getImagesForTag(tagId);
+            if (stale()) return; // 用户已切换到其它标签/视图,放弃本次渲染
 
             // ★ 文件夹标签：文件夹内容 ∪ 手动标记的图片（image_tags 关联）。
             //   修复：把图片手动打上该标签后，标签视图也显示它们，而不仅是文件夹本身。
@@ -3344,8 +3533,13 @@ const Gallery = (() => {
                 // 先把附加图片加载进 images，供 applyCurrentFilter 过滤保留
                 if (extraPaths.length > 0) {
                     try {
+                        if (stale()) return;
                         const extra = await loadImagesByPaths(extraPaths, 0, extraPaths.length);
-                        images.push(...(extra.images || []));
+                        // ★ 去重 push:反复进出同一标签视图不会重复累积
+                        const existPaths = new Set(images.map(i => i.path));
+                        const newExtra = (extra.images || []).filter(i => !existPaths.has(i.path));
+                        newExtra.forEach(i => { i._folderTagExtra = true; });
+                        images.push(...newExtra);
                         invalidatePathIndex();
                     } catch (err) {
                         console.warn('[Gallery] 文件夹标签附加图片加载失败:', err);
@@ -3356,7 +3550,7 @@ const Gallery = (() => {
                 // ★ 陈旧续体守卫：await 期间用户可能已切到其它视图，
                 //   此时当前文件夹不再是本标签的文件夹，放弃重建，避免覆盖新视图。
                 const normNow = String(currentFolderFilter || '').replace(/\\/g, '/');
-                if (normNow === normFolder && folderTagExtraPaths === null) {
+                if (!stale() && normNow === normFolder && folderTagExtraPaths === null) {
                     folderTagExtraPaths = new Set(extraPaths);
                     applyCurrentFilter();
                     sortImages();
@@ -3392,6 +3586,7 @@ const Gallery = (() => {
 
             // ★ 精准查询：只向 Go 请求标签关联的图片路径，而非全量
             const firstResult = await loadImagesByPaths(taggedPaths, 0, FOLDER_LOOKAHEAD);
+            if (stale()) return;
             const tagImages = firstResult.images;
             // ★ 总数用后端返回的真实图片数：路径数可能 > 可加载图片数（部分文件已删/不在库），
             //   若用路径数，offset 永远 < total，底部"加载中"会一直卡住。
@@ -3426,19 +3621,58 @@ const Gallery = (() => {
         }
     }
 
+    // ★ 进入收藏视图前记住来源视图,取消勾选时恢复(否则会掉进"全部图片")
+    let favViewReturnState = null;
+    let suppressEmptyRestore = false; // 主动回到空白占位后,阻止空态自愈自动拉回文件夹
+
+    // ★ 标签视图内的"仅显示收藏"交集开关:勾选 = 只看 当前标签 ∩ 收藏,不切走视图
+    let tagViewFavOnly = false;
+
     async function filterByFavorites(onlyFavorites) {
-        if (!onlyFavorites) {
-            currentTagFilter = null;
-            currentFavoriteFilter = false;
-            isFilteringActive = !!currentFolderFilter;
+        // ★ 标签视图内:在当前标签的图片范围内筛选收藏(取消勾选即恢复标签全部),
+        //   不再切换到全局收藏视图(原行为会让标签上下文丢失/内容全部消失)
+        if (currentTagFilter) {
+            tagViewFavOnly = !!onlyFavorites;
+            if (tagViewFavOnly && favoriteCacheDirty) {
+                await refreshFavoriteCache();
+            }
             applyCurrentFilter();
             sortImages();
             render();
             return;
         }
+        if (!onlyFavorites) {
+            currentTagFilter = null;
+            currentFavoriteFilter = false;
+            // 退出收藏视图:清理分页状态,释放路径数组
+            favPaths = [];
+            favLoadTotal = 0;
+            favLoadOffset = 0;
+            if (typeof Sidebar !== 'undefined' && Sidebar.setFavoritesChecked) Sidebar.setFavoritesChecked(false);
+            // ★ 恢复进入收藏视图前的视图(文件夹),而不是显示全部图片
+            const ret = favViewReturnState;
+            favViewReturnState = null;
+            if (ret && ret.folder) {
+                await filterByFolder(ret.folder, null, { forceRefresh: false });
+                return;
+            }
+            // ★ 无来源文件夹(用户没浏览过文件夹,直接在标签页勾选收藏):
+            //   回到初始空白占位页,而不是把收藏视图加载进内存的图片显示出来
+            isFilteringActive = false;
+            filteredImages = [];
+            suppressEmptyRestore = true; // 阻止空态自愈把最后的文件夹拉回来
+            clearSelection();
+            _clearGrid();
+            showGalleryPlaceholder(I18n.t('gallery.placeholder'));
+            updateImageCount();
+            return;
+        }
         // ★ 修复：进入收藏视图前中断进行中的文件夹加载（同 filterByTag）
         abortFolderSwitch();
         cancelProgressiveRender();
+        removeFolderTagExtraImages();
+        // ★ 记录来源视图(文件夹),供取消勾选时恢复
+        favViewReturnState = { folder: currentFolderFilter };
 
         currentTagFilter = null;
         currentFavoriteFilter = true;
@@ -3505,9 +3739,13 @@ const Gallery = (() => {
     }
 
     async function clearFilters() {
+        favViewReturnState = null;
+        tagViewFavOnly = false;
         currentFolderFilter = null;
         currentTagFilter = null;
         currentFavoriteFilter = false;
+        removeFolderTagExtraImages();
+        if (typeof Sidebar !== 'undefined' && Sidebar.setFavoritesChecked) Sidebar.setFavoritesChecked(false);
         isFilteringActive = false;
         // ★ 重置标签分页状态
         tagPaths = [];
@@ -3672,7 +3910,7 @@ const Gallery = (() => {
             //      那会先走 filterByFolder(null) 更新 lastLoadedFolderPath 之前的渲染路径，
             //      且恢复只触发一次。
             const inRootView = !currentFolderFilter && !currentTagFilter && !currentFavoriteFilter && !isSearchMode;
-            if (inRootView && lastLoadedFolderPath && !lastFolderRestoreAttempted && !lastFolderRestoring) {
+            if (inRootView && !suppressEmptyRestore && lastLoadedFolderPath && !lastFolderRestoreAttempted && !lastFolderRestoring) {
                 lastFolderRestoreAttempted = true;
                 lastFolderRestoring = true;
                 console.log('[Gallery] 空态自愈：重新加载最后浏览的文件夹', lastLoadedFolderPath);
@@ -4938,6 +5176,20 @@ const Gallery = (() => {
         card._thumbUrl = imgData.thumbnailUrl;
         card._imgData = imgData;
 
+        // ★ 拖拽到左侧文件夹树进行批量移动（拖拽）/ 复制（Ctrl+拖拽）。
+        //   拖动的图片在选区内时携带整个选区，否则只携带该卡片。
+        card.draggable = true;
+        card.addEventListener('dragstart', (e) => {
+            let paths;
+            if (selectedImages.has(imgData.path)) {
+                paths = getSelectedImages().map(i => i.path);
+            } else {
+                paths = [imgData.path];
+            }
+            e.dataTransfer.setData('application/x-lg-image-paths', JSON.stringify(paths));
+            e.dataTransfer.effectAllowed = 'copyMove';
+        });
+
         if (selectedImages.has(imgData.path)) {
             card.classList.add('selected');
         }
@@ -5340,7 +5592,11 @@ const Gallery = (() => {
     // ★ phase2
     // overlay / hoverActions / card-info（requestIdleCallback 延迟创建）
     function _scheduleCardDetails(card, wrapper, imgData) {
-        const schedule = window.requestIdleCallback || function (cb) { return setTimeout(cb, 0); };
+        // ★ 必须带 timeout：索引/缩略图生成期间主线程长期繁忙，无 timeout 的
+        //   requestIdleCallback 会被无限推迟 → 收藏/标签按钮一直不出现、hover 无反应
+        const schedule = window.requestIdleCallback
+            ? function (cb) { return window.requestIdleCallback(cb, { timeout: 1500 }); }
+            : function (cb) { return setTimeout(cb, 0); };
         const cancel = window.cancelIdleCallback || clearTimeout;
         let handle;
 
@@ -5589,9 +5845,8 @@ const Gallery = (() => {
                         styleEl.textContent = (typeof WailsBridge !== 'undefined' && WailsBridge.fixRelativeUrls) ? WailsBridge.fixRelativeUrls(scoped) : scoped;
                         styleEl.removeAttribute('data-scope');
                     });
-                    inner.querySelectorAll('script').forEach(s => {
-                        try { eval(s.textContent); } catch(e) {}
-                    });
+            // ★ 安全：不执行 HTML 标签中的 <script>，纯展示定位
+            inner.querySelectorAll('script').forEach(s => s.remove());
                     requestAnimationFrame(() => {
                         if (isFill) {
                             // ★ 填满容器模式：自适应缩放内容到容器内（图片加载后自动重算）
@@ -5864,10 +6119,13 @@ const Gallery = (() => {
 
     async function batchToggleFavorite() {
         const selected = getSelectedImages();
-        for (const img of selected) {
-            await Storage.setFavorite(img.path, true);
+        if (selected.length === 0) {
+            showToast(t('toast.no_selection'), 'warning');
+            return;
         }
-        // 标记缓存为脏，下次渲染时刷新
+        const paths = selected.map(img => img.path);
+        // ★ 单事务批量写入，替代逐张 IPC（全选几百张时不再卡顿）
+        await Storage.setFavoritesBatch(paths, true);
         favoriteCacheDirty = true;
         showToast(t('toast.batch_images_favorited').replace('{n}', selected.length), 'success');
         render();
@@ -5879,9 +6137,8 @@ const Gallery = (() => {
             showToast(t('toast.no_selection'), 'warning');
             return;
         }
-        for (const img of selected) {
-            await Storage.setFavorite(img.path, false);
-        }
+        const paths = selected.map(img => img.path);
+        await Storage.setFavoritesBatch(paths, false);
         favoriteCacheDirty = true;
         clearSelection();
         await refreshCurrentFilteredView();
@@ -5916,7 +6173,6 @@ const Gallery = (() => {
         }
 
         const paths = selected.map(img => img.path);
-        const savedFilter = currentFolderFilter;
 
         let result;
         try {
@@ -5946,14 +6202,11 @@ const Gallery = (() => {
 
         clearSelection();
 
-        // 从后端重新加载，确保前后端状态一致
+        // ★ 实时刷新：重拉目标文件夹与各源文件夹的数据，并按当前视图重渲染
+        const affected = [targetFolderPath, ...selected.map(img => imageFolderKey(img))];
+        await refreshAfterFileOp(affected);
         if (typeof Sidebar !== 'undefined' && Sidebar.refreshFolderTree) {
             await Sidebar.refreshFolderTree();
-        }
-        if (savedFilter) {
-            await filterByFolder(savedFilter, null, { forceRefresh: false });
-        } else {
-            await clearFilters();
         }
     }
 
@@ -5965,7 +6218,6 @@ const Gallery = (() => {
         }
 
         const paths = selected.map(img => img.path);
-        const savedFilter = currentFolderFilter;
 
         let result;
         try {
@@ -5995,29 +6247,31 @@ const Gallery = (() => {
 
         clearSelection();
 
+        // ★ 实时刷新：重拉目标文件夹（源不变），并按当前视图重渲染
+        const affected = [targetFolderPath, ...selected.map(img => imageFolderKey(img))];
+        await refreshAfterFileOp(affected);
         if (typeof Sidebar !== 'undefined' && Sidebar.refreshFolderTree) {
             await Sidebar.refreshFolderTree();
-        }
-        if (savedFilter) {
-            await filterByFolder(savedFilter, null, { forceRefresh: false });
-        } else {
-            await clearFilters();
         }
     }
 
     async function batchDelete() {
         const selected = getSelectedImages();
-        if (!confirm(t('sidebar.confirm_delete_image').replace('{n}', selected.length))) return;
+        if (!confirm(t('batch.confirm_delete_disk').replace('{n}', selected.length))) return;
 
-        // 收集要删除的 image ID，调用后端清理缩略图和数据库
+        // 收集要删除的 image ID，调用后端：删除磁盘文件 + 清理缩略图/数据库/用户数据
         const ids = selected.map(img => img.id || img.ID).filter(Boolean);
+        let result = null;
         try {
-            await WailsBridge.removeImages(ids);
+            result = await WailsBridge.removeImageFiles(ids);
         } catch (err) {
             console.error('[Gallery] 后端删除失败:', err);
         }
+        // 删除失败的文件（保留在图库中，不清理内存记录）
+        const failedPaths = new Set((result && result.errors) || []);
 
         for (const img of selected) {
+            if (failedPaths.has(img.path)) continue;
             try {
                 if (img.thumbnailUrl && img.thumbnailUrl.startsWith('blob:')) {
                     URL.revokeObjectURL(img.thumbnailUrl);
@@ -6042,7 +6296,14 @@ const Gallery = (() => {
             applyCurrentFilter();
             render();
         }
-        showToast(t('toast.batch_images_deleted').replace('{n}', selected.length), 'success');
+        if (typeof Sidebar !== 'undefined' && Sidebar.refreshFolderTree) {
+            await Sidebar.refreshFolderTree();
+        }
+        if (failedPaths.size > 0) {
+            showToast(t('toast.delete_failed') + ': ' + failedPaths.size, 'error');
+        } else {
+            showToast(t('toast.batch_images_deleted').replace('{n}', selected.length), 'success');
+        }
     }
 
     // ==================== 批量反推 ====================
@@ -6070,6 +6331,12 @@ const Gallery = (() => {
     }
 
     async function startBatchReverse() {
+        // 重入保护：batchRunning 只写不读会导致多任务并发互踩共享状态
+        if (batchRunning) {
+            showToast(t('toast.batch_already_running'), 'warning');
+            return;
+        }
+
         const selected = getSelectedImages();
         if (selected.length === 0) {
             showToast(t('toast.select_image_first'), 'warning');
@@ -6078,13 +6345,19 @@ const Gallery = (() => {
 
         // 获取 API 配置
         let config = null;
-        if (typeof Storage !== 'undefined') {
-            const activeId = await Storage.getSetting('activeApiConfigId', null);
-            if (activeId) {
-                const configs = await Storage.getAllApiConfigs();
-                config = configs.find(c => c.id === activeId) || null;
+        try {
+            if (typeof Storage !== 'undefined') {
+                const activeId = await Storage.getSetting('activeApiConfigId', null);
+                if (activeId) {
+                    const configs = await Storage.getAllApiConfigs();
+                    config = configs.find(c => c.id === activeId) || null;
+                }
+                if (!config) config = await Storage.getDefaultApiConfig();
             }
-            if (!config) config = await Storage.getDefaultApiConfig();
+        } catch (err) {
+            console.error('[Gallery] 读取 API 配置失败:', err);
+            showToast(t('detail.api_not_configured'), 'warning');
+            return;
         }
         if (!config) {
             showToast(t('detail.api_not_configured'), 'warning');
@@ -6100,12 +6373,10 @@ const Gallery = (() => {
         batchRunning = true;
         batchPaused = false;
         batchStopped = false;
+        batchAbortController = new AbortController();
 
         // 退出编辑模式，显示进度条
-        if (typeof App !== 'undefined' && App.setEditMode) {
-            App.setEditMode(false);
-        }
-        clearSelection();
+        exitEditMode();
         updateBatchProgressUI();
 
         // 绑定暂停/停止按钮
@@ -6119,6 +6390,8 @@ const Gallery = (() => {
         const onStop = () => {
             batchStopped = true;
             batchPaused = false;
+            // 中断当前正在进行的 API 请求（否则要等超时+重试自然结束）
+            if (batchAbortController) batchAbortController.abort();
             if (batchResolve) batchResolve();
         };
         if (btnPause) btnPause.addEventListener('click', onPause);
@@ -6126,47 +6399,61 @@ const Gallery = (() => {
 
         showToast(t('toast.batch_prompt_start').replace('{n}', batchTotal), 'info');
 
-        // 逐个处理
-        for (const img of batchQueue) {
-            if (batchStopped) break;
+        try {
+            // 逐个处理
+            for (const img of batchQueue) {
+                if (batchStopped) break;
 
-            while (batchPaused && !batchStopped) {
-                await new Promise(r => { batchResolve = r; });
-            }
-            if (batchStopped) break;
+                while (batchPaused && !batchStopped) {
+                    await new Promise(r => { batchResolve = r; });
+                }
+                if (batchStopped) break;
 
-            try {
-                await processBatchImage(img, config);
-                batchCompleted++;
-                if (typeof WailsBridge !== 'undefined' && WailsBridge.appendReverseLog) {
-                    WailsBridge.appendReverseLog(img.name, img.path, '').catch(() => {});
+                try {
+                    const result = await processBatchImage(img, config, batchAbortController.signal);
+                    batchCompleted++;
+                    if (typeof WailsBridge !== 'undefined' && WailsBridge.appendReverseLog) {
+                        // 成功日志记录实际反推结果（截断，避免日志文件膨胀）
+                        const summary = result.positivePrompt || '';
+                        WailsBridge.appendReverseLog(img.name, img.path, summary).catch(() => {});
+                    }
+                } catch (err) {
+                    console.warn('[Gallery] 批量反推失败:', img.name, err.message);
+                    if (err.message === '已取消') {
+                        // 用户主动停止：不计为失败
+                    } else {
+                        batchFailed++;
+                    }
+                    const errMsg = err.message || String(err);
+                    if (typeof WailsBridge !== 'undefined' && WailsBridge.appendReverseLog) {
+                        WailsBridge.appendReverseLog(img.name, img.path, errMsg).catch(() => {});
+                    }
                 }
-            } catch (err) {
-                console.warn('[Gallery] 批量反推失败:', img.name, err.message);
-                batchFailed++;
-                const errMsg = err.message || String(err);
-                if (typeof WailsBridge !== 'undefined' && WailsBridge.appendReverseLog) {
-                    WailsBridge.appendReverseLog(img.name, img.path, errMsg).catch(() => {});
-                }
+                updateBatchProgressUI();
             }
-            updateBatchProgressUI();
+
+            // 完成
+            const msg = batchStopped
+                ? t('toast.batch_prompt_stopped').replace('{done}', batchCompleted).replace('{total}', batchTotal) + (batchFailed > 0 ? t('toast.batch_failed_suffix').replace('{n}', batchFailed) : '')
+                : t('toast.batch_prompt_completed').replace('{done}', batchCompleted).replace('{total}', batchTotal) + (batchFailed > 0 ? t('toast.batch_failed_suffix').replace('{n}', batchFailed) : '');
+            showToast(msg, batchStopped ? 'warning' : 'success');
+        } finally {
+            batchRunning = false;
+            batchResolve = null;
+            batchAbortController = null;
+            // 延迟隐藏进度条；期间若新任务启动会先清掉本定时器
+            if (batchHideTimer) clearTimeout(batchHideTimer);
+            batchHideTimer = setTimeout(() => {
+                batchHideTimer = null;
+                if (!batchRunning) hideBatchProgressUI();
+            }, 3000);
+            // 解绑按钮（放 finally，异常路径也不残留监听器）
+            if (btnPause) btnPause.removeEventListener('click', onPause);
+            if (btnStop) btnStop.removeEventListener('click', onStop);
         }
-
-        // 完成
-        batchRunning = false;
-        const msg = batchStopped
-            ? t('toast.batch_prompt_stopped').replace('{done}', batchCompleted).replace('{total}', batchTotal) + (batchFailed > 0 ? t('toast.batch_failed_suffix').replace('{n}', batchFailed) : '')
-            : t('toast.batch_prompt_completed').replace('{done}', batchCompleted).replace('{total}', batchTotal) + (batchFailed > 0 ? t('toast.batch_failed_suffix').replace('{n}', batchFailed) : '');
-        showToast(msg, batchStopped ? 'warning' : 'success');
-
-        setTimeout(hideBatchProgressUI, 3000);
-
-        // 解绑按钮
-        if (btnPause) btnPause.removeEventListener('click', onPause);
-        if (btnStop) btnStop.removeEventListener('click', onStop);
     }
 
-    async function processBatchImage(img, config) {
+    async function processBatchImage(img, config, signal) {
         // 获取 base64
         let base64;
         if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
@@ -6184,14 +6471,29 @@ const Gallery = (() => {
         if (!base64) throw new Error('无法获取图片数据');
 
         // 调用 AI API
-        const result = await ApiService.reversePrompt(base64, config);
+        const result = await ApiService.reversePrompt(base64, config, signal);
 
-        // 保存提示词
-        await Storage.addPromptVersion(img.path, {
-            positivePrompt: result.positivePrompt || '',
-            negativePrompt: result.negativePrompt || '',
-            source: 'ai_generated'
-        });
+        // 空结果不落库：解析失败产生的空 prompt 会污染版本列表
+        if (!result.positivePrompt && !result.negativePrompt) {
+            throw new Error('API 返回了空的反推结果');
+        }
+
+        // 保存提示词；写回失败时先把结果记进日志，避免 API 已扣费但结果丢失
+        try {
+            await Storage.addPromptVersion(img.path, {
+                positivePrompt: result.positivePrompt || '',
+                negativePrompt: result.negativePrompt || '',
+                source: 'ai_generated'
+            });
+        } catch (saveErr) {
+            console.error('[Gallery] 反推结果保存失败:', img.name, saveErr);
+            if (typeof WailsBridge !== 'undefined' && WailsBridge.appendReverseLog) {
+                WailsBridge.appendReverseLog(img.name, img.path,
+                    '[保存失败] ' + (result.positivePrompt || '')).catch(() => {});
+            }
+            throw new Error('反推成功但保存失败: ' + (saveErr.message || saveErr));
+        }
+        return result;
     }
 
     // ==================== 工具函数 ====================
@@ -6762,6 +7064,7 @@ const Gallery = (() => {
      * @param {boolean} append - 是否追加（加载更多）
      */
     async function displaySearchResults(galleryImages, query, total, append) {
+        if (!append) { favViewReturnState = null; tagViewFavOnly = false; } // 进入搜索作废快照
         const isWails = typeof WailsBridge !== 'undefined' && WailsBridge.isWails();
 
         // 确保 cachedHttpBaseURL 已获取（搜索可能在浏览文件夹之前触发）
@@ -6939,6 +7242,10 @@ const Gallery = (() => {
             render();
         },
         getSelectedImages,
+        selectPaths: (paths) => {
+            selectedImages = new Set(paths || []);
+            updateSelectionUI();
+        },
         clearSelection,
         scrollToImage,
         revealImage,              // ★ 定位并滚动到指定图片（侧边栏预览点击追踪用）
@@ -6948,6 +7255,12 @@ const Gallery = (() => {
         batchToggleFavorite,
         batchRemoveFavorite,
         batchDelete,
+        batchMove,
+        batchCopy,
+        setPendingFileOp,
+        clearPendingFileOp,
+        getPendingFileOp,
+        confirmPendingFileOp,
         startBatchReverse,
         getImages: () => isFilteringActive ? filteredImages : images,
         triggerLoadMore: loadMoreFolderImages,

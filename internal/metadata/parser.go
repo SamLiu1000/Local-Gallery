@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/rwcarlsen/goexif/exif"
@@ -877,11 +878,14 @@ func ParseTextChunks(textChunks map[string]string) *ParsedParams {
 	// 3. SD/JSON/XMP 路径
 	if paramText != "" {
 		parsed := parseParamText(paramText)
-		// ★ ComfyUI 增强：用 workflow chunk 的 widgets_values 补全缺失参数。
-		//   prompt 节点图往往缺少 Size / 模型路径目录 / 部分采样参数，
-		//   workflow 里存有完整的 UI widgets_values（有序数组），可精确补全。
+		// ★ ComfyUI 增强：用 workflow chunk 的 widgets_values 补全缺失参数，
+		//   并以 workflow 原文回写 prompt/negative，保留用户输入的 {...} 权重花括号
+		//   （api-format 的 inputs.text 会被 ComfyUI 剥掉这些括号）。
 		if parsed != nil && parsed.SourceTool == "ComfyUI" {
 			if wfRaw, ok := textChunks["workflow"]; ok && wfRaw != "" {
+				if re := parseComfyUIJSON(json.RawMessage(paramText), json.RawMessage(wfRaw)); re != nil {
+					parsed = re
+				}
 				mergeWorkflowParams(parsed, wfRaw)
 			}
 		}
@@ -962,8 +966,20 @@ func mergeWorkflowParams(p *ParsedParams, wfRaw string) {
 	if !ok {
 		return
 	}
+	// MiniMax H3 Studio 系列节点把 prompt 文本存在 workflow 的 widgets_values[0]
+	// （同 widgets_values_named.prompt），API prompt 节点图里没有文本字段。
+	// 同一时间轴可能有多个分段采样器节点，按出现顺序去重后拼接。
+	var h3Prompts []string
+	h3Seen := make(map[string]bool)
 	for _, node := range nodes {
 		w := node.Widgets
+		if node.Type == "H3StudioContextKSampler" {
+			if s := wfStr(w, 0); s != "" && !h3Seen[s] {
+				h3Seen[s] = true
+				h3Prompts = append(h3Prompts, s)
+			}
+			continue
+		}
 		switch node.Type {
 		case "EmptyLatentImage", "EmptySD3LatentImage", "EmptyHunyuanLatentVideo", "EmptyFluxLatentImage":
 			// widgets_values: [width, height, batch_size]
@@ -1081,6 +1097,11 @@ func mergeWorkflowParams(p *ParsedParams, wfRaw string) {
 				}
 			}
 		}
+	}
+
+	// 只补缺失，不覆盖 prompt 节点图已解析出的文本
+	if p.Prompt == "" && len(h3Prompts) > 0 {
+		p.Prompt = strings.Join(h3Prompts, "\n\n")
 	}
 
 	// ★ 去重：prompt 节点图与 workflow widgets 可能重复解析同一批 LoRA，
@@ -1255,7 +1276,7 @@ func isComfyUINodeGraph(top map[string]json.RawMessage) bool {
 
 // parseComfyUINodeGraph 解析 ComfyUI 原始节点图（无外层 prompt/workflow 包装）
 func parseComfyUINodeGraph(nodes map[string]json.RawMessage) *ParsedParams {
-	return parseComfyUIJSONNodes(nodes)
+	return parseComfyUIJSONNodes(nodes, nil)
 }
 
 // parseComfyUIJSON 解析 ComfyUI 节点图 JSON（API 包装格式）
@@ -1264,10 +1285,69 @@ func parseComfyUIJSON(promptRaw, workflowRaw json.RawMessage) *ParsedParams {
 	if err := json.Unmarshal(promptRaw, &nodes); err != nil {
 		return &ParsedParams{SourceTool: "ComfyUI", Extra: map[string]string{}}
 	}
-	return parseComfyUIJSONNodes(nodes)
+	// workflow chunk 中的 widgets_values 保存用户在各文本 widget 里输入的原文。
+	// api-format 的 inputs.text 会被 ComfyUI 规范化（如剥掉 {...} 权重花括号），
+	// 因此优先用 workflow 原文，避免用户输入的 {} 丢失。
+	wfText := parseComfyWorkflowTextMap(workflowRaw)
+	return parseComfyUIJSONNodes(nodes, wfText)
 }
 
-func parseComfyUIJSONNodes(nodes map[string]json.RawMessage) *ParsedParams {
+// parseComfyWorkflowTextMap 从 workflow chunk 提取各个文本型节点（以节点 id 为键）
+// 的原始 widget 文本。workflow 结构为 {"nodes":[{"id":6,"type":"CLIPTextEncode",
+// "widgets_values":["文本", ...]}]}，文本 widget 通常排在 widgets_values[0]。
+func parseComfyWorkflowTextMap(workflowRaw json.RawMessage) map[string]string {
+	if len(workflowRaw) == 0 || string(workflowRaw) == "null" {
+		return nil
+	}
+	var wf struct {
+		Nodes []struct {
+			ID            int           `json:"id"`
+			Type          string        `json:"type"`
+			WidgetsValues []interface{} `json:"widgets_values"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(workflowRaw, &wf); err != nil {
+		return nil
+	}
+
+	// 允许作为文本来源的节点类型：已知文本节点白名单，或类型名带 Text/Encode/Prompt
+	// 的节点（各插件文本节点命名不定）。避免把 GLSLShader 等含长字符串的非文本节点误当文本。
+	textTypes := map[string]bool{
+		"CLIPTextEncode":              true,
+		"CLIPTextEncodeSDXL":          true,
+		"TextEncodeQwenImageEditPlus": true,
+		"PrimitiveStringMultiline":    true,
+		"PrimitiveNode":               true,
+	}
+	out := make(map[string]string)
+	for _, n := range wf.Nodes {
+		if n.Type == "" {
+			continue
+		}
+		if len(n.WidgetsValues) == 0 {
+			continue
+		}
+		s, ok := n.WidgetsValues[0].(string)
+		if !ok || s == "" {
+			continue
+		}
+		tn := strings.ToLower(n.Type)
+		isTextish := textTypes[n.Type] || strings.Contains(tn, "text") || strings.Contains(tn, "encode") || strings.Contains(tn, "prompt")
+		if isTextish {
+			out[itoa(n.ID)] = s
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func itoa(i int) string {
+	return strconv.Itoa(i)
+}
+
+func parseComfyUIJSONNodes(nodes map[string]json.RawMessage, wfText map[string]string) *ParsedParams {
 	p := &ParsedParams{SourceTool: "ComfyUI", Extra: map[string]string{}}
 	classTypes := map[string]int{}
 
@@ -1377,6 +1457,10 @@ func parseComfyUIJSONNodes(nodes map[string]json.RawMessage) *ParsedParams {
 			}
 		}
 		if textVal != "" {
+			// 优先返回 workflow widgets 里的用户原文，以保留 {...} 权重花括号
+			if wt := wfText[nodeID]; wt != "" {
+				return wt
+			}
 			return textVal
 		}
 
@@ -1432,6 +1516,10 @@ func parseComfyUIJSONNodes(nodes map[string]json.RawMessage) *ParsedParams {
 				txt := inputs.Text
 				if txt == "" {
 					txt = inputs.Prompt
+				}
+				// workflow widgets 中的原文优先，保留 {...} 权重花括号
+				if wt := wfText[nodeID]; wt != "" {
+					txt = wt
 				}
 				if txt != "" {
 					textNodes[nodeID] = txt
@@ -1495,33 +1583,32 @@ func parseComfyUIJSONNodes(nodes map[string]json.RawMessage) *ParsedParams {
 				p.Model = loraDisplayName(inputs.CkptName)
 			}
 
-			case "UNETLoader", "LoaderGGUF":
-				var inputs struct {
-					UnetName string `json:"unet_name"`
-				}
-				if json.Unmarshal(node.Inputs, &inputs) == nil && inputs.UnetName != "" {
-					p.Model = loraDisplayName(inputs.UnetName)
-				}
+		case "UNETLoader", "LoaderGGUF":
+			var inputs struct {
+				UnetName string `json:"unet_name"`
+			}
+			if json.Unmarshal(node.Inputs, &inputs) == nil && inputs.UnetName != "" {
+				p.Model = loraDisplayName(inputs.UnetName)
+			}
 
-			case "NunchakuQwenImageDiTLoader", "DiTLoader", "FluxDiTLoader":
-				var inputs struct {
-					ModelName string `json:"model_name"`
-					UnetName  string `json:"unet_name"`
-					Model     string `json:"model"`
+		case "NunchakuQwenImageDiTLoader", "DiTLoader", "FluxDiTLoader":
+			var inputs struct {
+				ModelName string `json:"model_name"`
+				UnetName  string `json:"unet_name"`
+				Model     string `json:"model"`
+			}
+			if json.Unmarshal(node.Inputs, &inputs) == nil {
+				name := inputs.ModelName
+				if name == "" {
+					name = inputs.UnetName
 				}
-				if json.Unmarshal(node.Inputs, &inputs) == nil {
-					name := inputs.ModelName
-					if name == "" {
-						name = inputs.UnetName
-					}
-					if name == "" {
-						name = inputs.Model
-					}
-					if name != "" {
-						p.Model = loraDisplayName(name)
-					}
+				if name == "" {
+					name = inputs.Model
 				}
-
+				if name != "" {
+					p.Model = loraDisplayName(name)
+				}
+			}
 
 		case "DualCLIPLoader":
 			var inputs struct {
@@ -1595,70 +1682,69 @@ func parseComfyUIJSONNodes(nodes map[string]json.RawMessage) *ParsedParams {
 				p.LoRAs = append(p.LoRAs, LoRAEntry{Name: loraDisplayName(inputs.LoraName), Weight: w})
 			}
 
-			case "Power Lora Loader (rgthree)":
-				// rgthree Power Lora Loader stores loras as lora_1, lora_2, ...
-				// Each value is {on: bool, lora: string, strength: float}.
-				var inputs map[string]json.RawMessage
-				if json.Unmarshal(node.Inputs, &inputs) == nil {
-					keys := make([]string, 0, len(inputs))
-					for k := range inputs {
-						if strings.HasPrefix(k, "lora_") {
-							keys = append(keys, k)
-						}
-					}
-					sort.Strings(keys)
-					for _, key := range keys {
-						var lora struct {
-							On       bool    `json:"on"`
-							Lora     string  `json:"lora"`
-							Strength float64 `json:"strength"`
-						}
-						if json.Unmarshal(inputs[key], &lora) == nil && lora.On && lora.Lora != "" {
-							p.LoRAs = append(p.LoRAs, LoRAEntry{
-								Name:   loraDisplayName(lora.Lora),
-								Weight: lora.Strength,
-							})
-						}
+		case "Power Lora Loader (rgthree)":
+			// rgthree Power Lora Loader stores loras as lora_1, lora_2, ...
+			// Each value is {on: bool, lora: string, strength: float}.
+			var inputs map[string]json.RawMessage
+			if json.Unmarshal(node.Inputs, &inputs) == nil {
+				keys := make([]string, 0, len(inputs))
+				for k := range inputs {
+					if strings.HasPrefix(k, "lora_") {
+						keys = append(keys, k)
 					}
 				}
-
-			case "NunchakuQwenImageLoraStack", "NunchakuQwenImageLoraStackV3":
-				// Nunchaku 系 Lora 堆叠节点：lora_name_N + lora_strength_N + enabled_N(V3)
-				// "None" 表示空槽位，跳过；V3 用 enabled_N 控制开关。
-				var inputs map[string]json.RawMessage
-				if json.Unmarshal(node.Inputs, &inputs) == nil {
-					// 收集序号 1..N，按 lora_name_N 判定槽位
-					var idxs []int
-					for k := range inputs {
-						var n int
-						if _, err := fmt.Sscanf(k, "lora_name_%d", &n); err == nil {
-							idxs = append(idxs, n)
-						}
+				sort.Strings(keys)
+				for _, key := range keys {
+					var lora struct {
+						On       bool    `json:"on"`
+						Lora     string  `json:"lora"`
+						Strength float64 `json:"strength"`
 					}
-					sort.Ints(idxs)
-					for _, n := range idxs {
-						var name string
-						if err := json.Unmarshal(inputs[fmt.Sprintf("lora_name_%d", n)], &name); err != nil || name == "" || name == "None" {
-							continue
-						}
-						// V3 的 enabled_N 若为 false 则跳过
-						if raw, ok := inputs[fmt.Sprintf("enabled_%d", n)]; ok {
-							var enabled bool
-							if json.Unmarshal(raw, &enabled) == nil && !enabled {
-								continue
-							}
-						}
-						weight := 1.0
-						if raw, ok := inputs[fmt.Sprintf("lora_strength_%d", n)]; ok {
-							json.Unmarshal(raw, &weight)
-						}
+					if json.Unmarshal(inputs[key], &lora) == nil && lora.On && lora.Lora != "" {
 						p.LoRAs = append(p.LoRAs, LoRAEntry{
-							Name:   loraDisplayName(name),
-							Weight: weight,
+							Name:   loraDisplayName(lora.Lora),
+							Weight: lora.Strength,
 						})
 					}
 				}
+			}
 
+		case "NunchakuQwenImageLoraStack", "NunchakuQwenImageLoraStackV3":
+			// Nunchaku 系 Lora 堆叠节点：lora_name_N + lora_strength_N + enabled_N(V3)
+			// "None" 表示空槽位，跳过；V3 用 enabled_N 控制开关。
+			var inputs map[string]json.RawMessage
+			if json.Unmarshal(node.Inputs, &inputs) == nil {
+				// 收集序号 1..N，按 lora_name_N 判定槽位
+				var idxs []int
+				for k := range inputs {
+					var n int
+					if _, err := fmt.Sscanf(k, "lora_name_%d", &n); err == nil {
+						idxs = append(idxs, n)
+					}
+				}
+				sort.Ints(idxs)
+				for _, n := range idxs {
+					var name string
+					if err := json.Unmarshal(inputs[fmt.Sprintf("lora_name_%d", n)], &name); err != nil || name == "" || name == "None" {
+						continue
+					}
+					// V3 的 enabled_N 若为 false 则跳过
+					if raw, ok := inputs[fmt.Sprintf("enabled_%d", n)]; ok {
+						var enabled bool
+						if json.Unmarshal(raw, &enabled) == nil && !enabled {
+							continue
+						}
+					}
+					weight := 1.0
+					if raw, ok := inputs[fmt.Sprintf("lora_strength_%d", n)]; ok {
+						json.Unmarshal(raw, &weight)
+					}
+					p.LoRAs = append(p.LoRAs, LoRAEntry{
+						Name:   loraDisplayName(name),
+						Weight: weight,
+					})
+				}
+			}
 
 		case "ModelSamplingSD3":
 			var inputs struct {

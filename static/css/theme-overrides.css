@@ -537,3 +537,105 @@
 :root[data-theme="gallery-light"] .gallery-toolbar {
     padding: 0 18px;
 }
+
+/* ============================================================
+   布局架构改造（第三层）：面板收起"小耳朵"与栏目合并
+   原设计：6px 细缝贴在面板边缘外，与面板卡片是两个元素。
+   新设计：耳朵成为面板卡片边缘生长出的凸舌 —— 骑跨面板边界
+   （半嵌在面板上、半凸出到画廊），完整圆角 + 描边 + 投影，
+   中央带抓握凹槽线，与所在面板卡片浑然一体。
+   仅作用于 5 套新主题；单色主题保持原样。
+   ============================================================ */
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left,
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right {
+    width: 18px;
+    height: 56px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    box-shadow: var(--shadow);
+    z-index: 120;
+    transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+/* 骑跨定位：向内嵌入面板 8px，向外凸出 10px */
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"]) .panel-toggle-left {
+    left: calc(var(--left-panel-width) - 8px);
+}
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"]) .panel-toggle-right {
+    right: calc(var(--right-panel-width) - 8px);
+}
+/* 悬浮面板主题：主容器有 12px 内边距，需补偿 */
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left {
+    left: calc(var(--left-panel-width) + 4px);
+}
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right {
+    right: calc(var(--right-panel-width) + 4px);
+}
+/* 中央抓握凹槽线 */
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left::before,
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 3px;
+    height: 16px;
+    transform: translate(-50%, -50%);
+    border-radius: 2px;
+    background: var(--text-muted);
+    opacity: 0.55;
+    transition: background 0.15s, opacity 0.15s;
+}
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left:hover,
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-light);
+    box-shadow: var(--shadow-lg);
+}
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left:hover::before,
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right:hover::before {
+    background: var(--accent);
+    opacity: 1;
+}
+/* 激活（面板被该耳朵操作后）状态保持 accent 语义 */
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left.active,
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right.active {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-left.active::before,
+:root:is([data-theme="gallery-dark"], [data-theme="gallery-light"], [data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) .panel-toggle-right.active::before {
+    background: var(--on-accent);
+    opacity: 1;
+}
+
+/* ============================================================
+   ★ 悬浮面板实底修复：arctic-aurora / egyptian-museum / watercolor-doodle
+   三套主题的 --bg-secondary 为半透明（毛玻璃设计意图是给侧栏用的），
+   但悬浮在图片内容上的面板若直接沿用会内容穿透、文字难以阅读。
+   以下浮层统一改用实色的 --bg-tertiary，并叠加 backdrop-filter 兜底。
+   gallery-dark / gallery-light 的 --bg-secondary 本身是实色，不受影响。
+   ============================================================ */
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"])
+.param-tags-panel,
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"])
+.advanced-search-panel,
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"])
+.search-history,
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"])
+.card-tag-dropdown,
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"])
+.layout-dropdown-menu {
+    background: var(--bg-tertiary);
+    backdrop-filter: blur(20px) saturate(1.15);
+    -webkit-backdrop-filter: blur(20px) saturate(1.15);
+}
+
+/* ★ 侧栏/顶栏实底：三套半透明主题下 #leftPanel/#rightPanel/#topBar 直接叠在
+   画廊图片上（如右侧信息栏"生成参数"一栏文字被透出的图片干扰）。
+   改用三套主题中的实色 --bg-tertiary，观感接近原合成色但不再内容穿透。 */
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) #topBar,
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) #leftPanel,
+:root:is([data-theme="arctic-aurora"], [data-theme="egyptian-museum"], [data-theme="watercolor-doodle"]) #rightPanel {
+    background: var(--bg-tertiary);
+}

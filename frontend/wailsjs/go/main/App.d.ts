@@ -24,6 +24,8 @@ export function CleanOrphanedThumbs():Promise<Record<string, any>>;
 
 export function ClearFolderThumbs(arg1:string):Promise<Record<string, any>>;
 
+export function CopyFiles(arg1:Array<string>,arg2:string):Promise<Record<string, any>>;
+
 export function DebugAppState():Promise<Record<string, any>>;
 
 export function DebugPagination(arg1:string):Promise<Record<string, any>>;
@@ -128,6 +130,8 @@ export function IsFavorite(arg1:string):Promise<boolean>;
 
 export function LogStartupTiming(arg1:string):Promise<void>;
 
+export function MoveFiles(arg1:Array<string>,arg2:string):Promise<Record<string, any>>;
+
 export function OpenFileLocation(arg1:string):Promise<void>;
 
 export function OpenReverseLog():Promise<void>;
@@ -153,6 +157,8 @@ export function RefreshAll():Promise<Record<string, any>>;
 export function RefreshFolder(arg1:string):Promise<main.FolderDiffResult>;
 
 export function RemoveFolder(arg1:string):Promise<main.ScanResult>;
+
+export function RemoveImageFiles(arg1:Array<string>):Promise<Record<string, any>>;
 
 export function RemoveImageTag(arg1:string,arg2:string):Promise<Record<string, any>>;
 
@@ -189,6 +195,8 @@ export function SelectThumbDBFile():Promise<string>;
 export function SetContext(arg1:context.Context):Promise<void>;
 
 export function SetFavorite(arg1:string,arg2:boolean):Promise<Record<string, any>>;
+
+export function SetFavoritesBatch(arg1:Array<string>,arg2:boolean):Promise<Record<string, any>>;
 
 export function SetLANConfig(arg1:boolean,arg2:number):Promise<Record<string, any>>;
 

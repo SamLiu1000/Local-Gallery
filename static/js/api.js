@@ -7,7 +7,8 @@
 
 const ApiService = (() => {
 
-    let currentRequestId = null;
+    // requestId 生命周期完全随单次请求（闭包持有），不再使用模块级单值——
+    // 单图反推与批量反推并发时，全局单值会让取消操作误杀别人的请求。
 
     // ==================== 默认提示词模板 ====================
 
@@ -49,8 +50,8 @@ Respond ONLY with the JSON object, no other text.`;
             const proxyBase = `${protocol}://${proxyHost}:${proxyPort}`;
             
             // 构建代理请求体：将原始请求信息打包，包含代理配置
+            // requestId 为本次请求的局部标识，取消/超时都只作用于它自己
             const requestId = 'req_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
-            currentRequestId = requestId;
             const proxyBody = {
                 requestId: requestId,
                 url: url,
@@ -69,23 +70,23 @@ Respond ONLY with the JSON object, no other text.`;
             // ★ Wails 环境：通过 WailsBridge 代理请求
             if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
                 if (options.signal && options.signal.aborted) {
-                    currentRequestId = null;
                     throw new DOMException('已取消', 'AbortError');
                 }
-                // 监听 AbortSignal：一旦触发立即取消 Go 层请求
+                // 监听 AbortSignal：一旦触发立即取消 Go 层请求。
+                // requestId 是本次请求的局部变量，闭包直接引用，取消永远作用于自己。
                 const onAbort = () => {
-                    if (currentRequestId) {
-                        WailsBridge.cancelProxyRequest(currentRequestId);
-                        currentRequestId = null;
-                    }
+                    WailsBridge.cancelProxyRequest(requestId);
                 };
                 if (options.signal) {
                     options.signal.addEventListener('abort', onAbort, { once: true });
                 }
-                const result = await WailsBridge.proxyRequest(proxyBody);
-                currentRequestId = null;
-                if (options.signal) {
-                    options.signal.removeEventListener('abort', onAbort);
+                let result;
+                try {
+                    result = await WailsBridge.proxyRequest(proxyBody);
+                } finally {
+                    if (options.signal) {
+                        options.signal.removeEventListener('abort', onAbort);
+                    }
                 }
                 if (options.signal && options.signal.aborted) {
                     throw new DOMException('已取消', 'AbortError');
@@ -109,11 +110,15 @@ Respond ONLY with the JSON object, no other text.`;
                 };
             }
 
-            currentRequestId = null; // 非 Wails 路径，无需 Go 层取消
+            // 非 Wails 路径：无需 Go 层取消，本地代理 fetch 也要透传 signal，
+            // 否则超时/取消在这条链路完全失效
+            if (options.signal && options.signal.aborted) {
+                throw new DOMException('已取消', 'AbortError');
+            }
 
             // 判断是否使用本地开发服务器的代理端点
             const localProxyUrl = `${window.location.protocol}//${window.location.host}/proxy`;
-            
+
             // 尝试通过本地服务器代理转发
             try {
                 const proxyResponse = await fetch(localProxyUrl, {
@@ -121,7 +126,8 @@ Respond ONLY with the JSON object, no other text.`;
                     headers: {
                         'Content-Type': 'application/json'
                     },
-                    body: JSON.stringify(proxyBody)
+                    body: JSON.stringify(proxyBody),
+                    signal: options.signal
                 });
 
                 if (!proxyResponse.ok) {
@@ -139,7 +145,8 @@ Respond ONLY with the JSON object, no other text.`;
                         headers: {
                             'Content-Type': 'application/json'
                         },
-                        body: JSON.stringify(proxyBody)
+                        body: JSON.stringify(proxyBody),
+                        signal: options.signal
                     });
 
                     if (!proxyResponse.ok) {
@@ -186,6 +193,9 @@ Respond ONLY with the JSON object, no other text.`;
                 canvas.width = width;
                 canvas.height = height;
                 const ctx = canvas.getContext('2d');
+                // 先铺白底再绘制：带透明通道的 PNG 转 JPEG 时透明区变黑会干扰反推
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, width, height);
                 ctx.drawImage(img, 0, 0, width, height);
                 // 输出为 JPEG 以减小体积
                 resolve(canvas.toDataURL('image/jpeg', quality));
@@ -332,8 +342,9 @@ Respond ONLY with the JSON object, no other text.`;
                 clearTimeout(timeoutId);
                 if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
 
-                // 用户主动取消
-                if (err.message === '已取消' || (externalSignal && externalSignal.aborted)) {
+                // 用户主动取消（含 Go 层回发的 canceled 错误）
+                if (err.message === '已取消' || err.message === 'canceled' ||
+                    (externalSignal && externalSignal.aborted)) {
                     throw new Error('已取消');
                 }
 
@@ -346,13 +357,22 @@ Respond ONLY with the JSON object, no other text.`;
                     err.name === 'AbortError' ||
                     msg.includes('Failed to fetch') ||
                     msg.includes('TypeError') ||
-                    msg.includes('timeout') ||
+                    msg.toLowerCase().includes('timeout') ||
                     msg.includes('NetworkError') ||
                     msg.includes('network');
 
                 if (isRetryable && attempt < maxRetries - 1) {
                     console.warn(`[API] 第 ${attempt + 1} 次尝试失败，${retryDelay / 1000}s 后重试:`, msg);
-                    await new Promise(resolve => setTimeout(resolve, retryDelay));
+                    // 重试等待期间也响应取消信号，点"停止"后不必等满间隔
+                    await new Promise(resolve => {
+                        const tid = setTimeout(resolve, retryDelay);
+                        if (externalSignal) {
+                            externalSignal.addEventListener('abort', () => {
+                                clearTimeout(tid);
+                                resolve();
+                            }, { once: true });
+                        }
+                    });
                     continue;
                 }
 
@@ -569,13 +589,6 @@ Respond ONLY with the JSON object, no other text.`;
         }
     }
 
-    function cancelCurrentRequest() {
-        if (currentRequestId && typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
-            WailsBridge.cancelProxyRequest(currentRequestId);
-            currentRequestId = null;
-        }
-    }
-
     // ==================== 公开 API ====================
 
     return {
@@ -583,7 +596,6 @@ Respond ONLY with the JSON object, no other text.`;
         testConnection,
         generateImage,
         fileToBase64,
-        urlToBase64,
-        cancelCurrentRequest
+        urlToBase64
     };
 })();

@@ -43,7 +43,7 @@
     <header id="topBar">
         <div class="topbar-left">
             <h1 class="app-title">Local Gallery</h1>
-            <span class="app-version">v1.0.7</span>
+            <span class="app-version">v1.0.8</span>
         </div>
         <div class="topbar-center">
             <div class="search-group">
@@ -322,6 +322,9 @@
                 <button id="btnBatchFavorite" class="btn-small"><span class="icon icon-favorite-on" style="pointer-events:none;"></span> <span data-i18n="batch.favorite" style="pointer-events:none;">收藏</span></button>
                 <button id="btnBatchUnfavorite" class="btn-small"><span class="icon icon-broken" style="pointer-events:none;"></span> <span data-i18n="batch.unfavorite" style="pointer-events:none;">取消收藏</span></button>
                 <button id="btnBatchReverse" class="btn-small btn-accent"><span class="icon icon-bot" style="pointer-events:none;"></span> <span data-i18n="batch.reverse" style="pointer-events:none;">批量反推</span></button>
+                <button id="btnBatchCopy" class="btn-small"><span class="icon icon-copy" style="pointer-events:none;"></span> <span data-i18n="batch.copy" style="pointer-events:none;">复制到…</span></button>
+                <button id="btnBatchMove" class="btn-small"><span class="icon icon-folder" style="pointer-events:none;"></span> <span data-i18n="batch.move" style="pointer-events:none;">移动到…</span></button>
+                <button id="btnBatchDelete" class="btn-small"><span class="icon icon-delete" style="pointer-events:none;"></span> <span data-i18n="batch.delete" style="pointer-events:none;">删除</span></button>
                 <button id="btnClearSelection" class="btn-small"><span class="icon icon-close" style="pointer-events:none;"></span> <span data-i18n="batch.clear_selection" style="pointer-events:none;">取消选择</span></button>
             </div>
 
@@ -570,15 +573,17 @@
     <input type="file" id="hiddenFolderInput" webkitdirectory directory multiple style="display:none;" />
 
     <!-- Wails 运行时 -->
-    <script src="js/wails-bridge.js?v=2.18"></script>
+    <script src="js/wails-bridge.js?v=2.19"></script>
     <!-- JavaScript 模块 -->
-    <script src="js/i18n.js?v=2.18"></script>
-    <script src="js/storage.js?v=2.18"></script>
-    <script src="js/icon-helper.js?v=2.18"></script>
-    <script src="js/metadata.js?v=2.18"></script>
-    <script src="js/api.js?v=2.18"></script>
-    <script src="js/sidebar.js?v=2.18"></script>
+    <script src="js/i18n.js?v=2.19"></script>
+    <script src="js/storage.js?v=2.19"></script>
+    <script src="js/icon-helper.js?v=2.19"></script>
+    <script src="js/metadata.js?v=2.19"></script>
+    <script src="js/api.js?v=2.19"></script>
+    <script src="js/sidebar.js?v=2.19"></script>
     <div class="image-context-menu" id="folderContextMenu" style="display:none;">
+        <button data-action="moveSelHere" id="ctxMoveSelHere"><span class="icon icon-folder"></span> <span data-i18n="ctx.move_sel_here">移动选中图片到此</span></button>
+        <button data-action="copySelHere" id="ctxCopySelHere"><span class="icon icon-copy"></span> <span data-i18n="ctx.copy_sel_here">复制选中图片到此</span></button>
         <button data-action="refresh"><span class="icon icon-refresh"></span> <span data-i18n="ctx.refresh">刷新</span></button>
         <button data-action="convertTag"><span class="icon icon-tag"></span> <span data-i18n="ctx.convert_tag">转换为标签</span></button>
         <button data-action="togglePreview"><span class="icon icon-grid"></span> <span id="ctxTogglePreviewLabel">开启预览</span></button>
@@ -590,12 +595,12 @@
     </div>
 
     <!-- 文件夹类型选择对话框 -->
-    <script src="js/gallery.js?v=2.18"></script>
-    <script src="js/detail.js?v=2.18"></script>
-    <script src="js/search.js?v=2.18"></script>
-    <script src="js/import-export.js?v=2.18"></script>
-    <script src="js/settings.js?v=2.18"></script>
-    <script src="js/diagnose-import.js?v=2.18"></script>
-    <script src="js/app.js?v=2.18"></script>
+    <script src="js/gallery.js?v=2.19"></script>
+    <script src="js/detail.js?v=2.19"></script>
+    <script src="js/search.js?v=2.19"></script>
+    <script src="js/import-export.js?v=2.19"></script>
+    <script src="js/settings.js?v=2.19"></script>
+    <script src="js/diagnose-import.js?v=2.19"></script>
+    <script src="js/app.js?v=2.19"></script>
 </body>
 </html>

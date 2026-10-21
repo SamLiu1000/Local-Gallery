@@ -208,13 +208,13 @@ const ImportExport = (() => {
                 resolve(selected ? selected.value : 'merge');
             });
 
-            // 点击遮罩关闭
-            overlay.addEventListener('click', (e) => {
+            // 点击遮罩关闭（覆盖式赋值，避免每次导入都叠加监听器）
+            overlay.onclick = (e) => {
                 if (e.target === overlay) {
                     overlay.style.display = 'none';
                     resolve(null);
                 }
-            });
+            };
         });
     }
 

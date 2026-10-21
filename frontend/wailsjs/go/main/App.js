@@ -42,6 +42,10 @@ export function ClearFolderThumbs(arg1) {
   return window['go']['main']['App']['ClearFolderThumbs'](arg1);
 }
 
+export function CopyFiles(arg1, arg2) {
+  return window['go']['main']['App']['CopyFiles'](arg1, arg2);
+}
+
 export function DebugAppState() {
   return window['go']['main']['App']['DebugAppState']();
 }
@@ -250,6 +254,10 @@ export function LogStartupTiming(arg1) {
   return window['go']['main']['App']['LogStartupTiming'](arg1);
 }
 
+export function MoveFiles(arg1, arg2) {
+  return window['go']['main']['App']['MoveFiles'](arg1, arg2);
+}
+
 export function OpenFileLocation(arg1) {
   return window['go']['main']['App']['OpenFileLocation'](arg1);
 }
@@ -300,6 +308,10 @@ export function RefreshFolder(arg1) {
 
 export function RemoveFolder(arg1) {
   return window['go']['main']['App']['RemoveFolder'](arg1);
+}
+
+export function RemoveImageFiles(arg1) {
+  return window['go']['main']['App']['RemoveImageFiles'](arg1);
 }
 
 export function RemoveImageTag(arg1, arg2) {
@@ -372,6 +384,10 @@ export function SetContext(arg1) {
 
 export function SetFavorite(arg1, arg2) {
   return window['go']['main']['App']['SetFavorite'](arg1, arg2);
+}
+
+export function SetFavoritesBatch(arg1, arg2) {
+  return window['go']['main']['App']['SetFavoritesBatch'](arg1, arg2);
 }
 
 export function SetLANConfig(arg1, arg2) {

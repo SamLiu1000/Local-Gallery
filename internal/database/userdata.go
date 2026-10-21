@@ -99,6 +99,67 @@ func (udb *UserDataDB) Close() error {
 	return udb.db.Close()
 }
 
+// MoveImageUserData 图片文件移动后，把标签和收藏记录迁移到新路径
+func (udb *UserDataDB) MoveImageUserData(oldPath, newPath string) error {
+	udb.mu.Lock()
+	defer udb.mu.Unlock()
+	tx, err := udb.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE image_tags SET image_path = ? WHERE image_path = ?", newPath, oldPath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE favorites SET image_path = ? WHERE image_path = ?", newPath, oldPath); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CopyImageUserData 图片文件复制后，把源路径的标签和收藏复制到新路径
+// （INSERT OR IGNORE：目标路径已有同名记录时跳过，保持幂等）
+func (udb *UserDataDB) CopyImageUserData(oldPath, newPath string) error {
+	udb.mu.Lock()
+	defer udb.mu.Unlock()
+	tx, err := udb.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO image_tags (image_path, tag_id, added_at)
+		SELECT ?, tag_id, added_at FROM image_tags WHERE image_path = ?
+	`, newPath, oldPath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO favorites (image_path, added_at)
+		SELECT ?, added_at FROM favorites WHERE image_path = ?
+	`, newPath, oldPath); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteImageUserData 删除某图片路径的标签和收藏记录（图片文件被删除时调用）
+func (udb *UserDataDB) DeleteImageUserData(imagePath string) error {
+	udb.mu.Lock()
+	defer udb.mu.Unlock()
+	tx, err := udb.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM image_tags WHERE image_path = ?", imagePath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM favorites WHERE image_path = ?", imagePath); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ==================== Imported Roots ====================
 
 // GetAllRoots 获取所有导入根目录
@@ -479,6 +540,46 @@ func (udb *UserDataDB) IsFavorite(imagePath string) (bool, error) {
 	var count int
 	err := udb.db.QueryRow("SELECT COUNT(*) FROM favorites WHERE image_path = ?", imagePath).Scan(&count)
 	return count > 0, err
+}
+
+// SetFavoritesBatch 批量设置/取消收藏（单事务），供批量操作一次 IPC 完成
+func (udb *UserDataDB) SetFavoritesBatch(paths []string, fav bool) error {
+	udb.mu.Lock()
+	defer udb.mu.Unlock()
+
+	tx, err := udb.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var stmt *sql.Stmt
+	if fav {
+		stmt, err = tx.Prepare("INSERT OR IGNORE INTO favorites (image_path, added_at) VALUES (?, ?)")
+	} else {
+		stmt, err = tx.Prepare("DELETE FROM favorites WHERE image_path = ?")
+	}
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := time.Now().Format(time.RFC3339)
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if fav {
+			if _, err := stmt.Exec(p, now); err != nil {
+				return err
+			}
+		} else {
+			if _, err := stmt.Exec(p); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // ImportFavorites 批量导入收藏

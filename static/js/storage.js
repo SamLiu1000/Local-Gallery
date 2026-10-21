@@ -22,7 +22,7 @@ const Storage = (() => {
     let autoSaveTimer = null;
 
     /** 防抖延迟（毫秒） */
-    const SAVE_DEBOUNCE_MS = 300;
+    const SAVE_DEBOUNCE_MS = 800;
 
     /** 是否有未保存的更改 */
     let hasUnsavedChanges = false;
@@ -73,16 +73,28 @@ const Storage = (() => {
         }
     }
 
+    let saveInFlight = false; // ★ 保存并发保护:旧快照后到会覆盖新改动
+
     function scheduleDebouncedSave() {
         if (autoSaveTimer) {
             clearTimeout(autoSaveTimer);
         }
         autoSaveTimer = setTimeout(() => {
             autoSaveTimer = null;
+            if (saveInFlight) {
+                // 上一次保存还没回来:等它结束后再补一次,避免乱序覆盖
+                setTimeout(scheduleDebouncedSave, SAVE_DEBOUNCE_MS);
+                return;
+            }
             if (hasUnsavedChanges && serverAvailable) {
+                saveInFlight = true;
                 saveToServer().then(() => {
+                    saveInFlight = false;
                     hasUnsavedChanges = false;
+                    // 保存期间又有改动?补一次保存
+                    if (hasUnsavedChanges) scheduleDebouncedSave();
                 }).catch(err => {
+                    saveInFlight = false;
                     console.warn('[Storage] 自动保存失败:', err.message);
                     hasUnsavedChanges = true;
                 });
@@ -241,6 +253,19 @@ const Storage = (() => {
                     'API配置:', serverDataCache.apiConfigs.length,
                     '设置字段:', Object.keys(serverDataCache.settings).length
                 );
+                // ★ Wails 模式：收藏/图片标签的真相源是 SQLite（user-data.json 只是
+                //   历史快照）。用 SQLite 全量覆盖缓存，否则启动后第一次防抖保存会把
+                //   json 旧快照回写，造成"取消的收藏复活/已删关联重现"。
+                if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
+                    try {
+                        serverDataCache.favorites = await WailsBridge.getAllFavorites() || [];
+                        serverDataCache.imageTags = await WailsBridge.getAllImageTags() || [];
+                        console.log('[Storage] 已用 SQLite 数据校准缓存: 收藏', serverDataCache.favorites.length,
+                            '图片标签', serverDataCache.imageTags.length);
+                    } catch (e) {
+                        console.warn('[Storage] SQLite 校准失败，沿用 json 快照:', e.message);
+                    }
+                }
                 // ★ 修复：数据就绪后派发事件，确保标签树等 UI 在拿到数据后重新渲染。
                 //   否则若启动时 refreshTagTree 早于 sync 完成（读到空 tags），
                 //   标签栏会空白，直到用户"创建新标签"才重新渲染。
@@ -502,6 +527,13 @@ const Storage = (() => {
     async function addTagToImage(imagePath, tagId) {
         if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
             await WailsBridge.addImageTag(imagePath, tagId);
+            // ★ 同步内存缓存：SQLite 是真相源，但缓存会随防抖保存整体回写
+            //   user-data.json，不同步会导致保存时把已删除的关联"复活"
+            const imgTags = serverDataCache.imageTags || [];
+            if (!imgTags.some(it => it.imagePath === imagePath && it.tagId === tagId)) {
+                imgTags.push({ imagePath, tagId, addedAt: new Date().toISOString() });
+                serverDataCache.imageTags = imgTags;
+            }
             return;
         }
         if (serverAvailable) {
@@ -525,6 +557,9 @@ const Storage = (() => {
     async function removeTagFromImage(imagePath, tagId) {
         if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
             await WailsBridge.removeImageTag(imagePath, tagId);
+            // ★ 同步内存缓存（同 addTagToImage 注释）
+            const imgTags = serverDataCache.imageTags || [];
+            serverDataCache.imageTags = imgTags.filter(it => !(it.imagePath === imagePath && it.tagId === tagId));
             return;
         }
         if (serverAvailable) {
@@ -547,12 +582,15 @@ const Storage = (() => {
         const tags = serverAvailable
             ? (serverDataCache.tags || [])
             : await (async () => { const s = getStore('tags'); return await promisify(s, 'getAll'); })();
+        // ★ visited 集合：parentId 数据一旦成环（历史数据/导入），无 visited 会死循环卡死主线程
         const ids = [];
+        const visited = new Set([tagId]);
         const stack = [tagId];
         while (stack.length) {
             const pid = stack.pop();
             for (const t of tags) {
-                if (t.parentId === pid) {
+                if (t.parentId === pid && !visited.has(t.id)) {
+                    visited.add(t.id);
                     ids.push(t.id);
                     stack.push(t.id);
                 }
@@ -611,6 +649,16 @@ const Storage = (() => {
     async function toggleFavorite(imagePath) {
         if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
             const result = await WailsBridge.toggleFavorite(imagePath);
+            // ★ 同步内存缓存（与 SQLite 真相源保持一致，防止防抖保存回写旧快照）
+            const favs = serverDataCache.favorites || [];
+            const idx = favs.indexOf(imagePath);
+            if (result.isFavorite && idx < 0) {
+                favs.push(imagePath);
+                serverDataCache.favorites = favs;
+            } else if (!result.isFavorite && idx >= 0) {
+                favs.splice(idx, 1);
+                serverDataCache.favorites = favs;
+            }
             return result.isFavorite;
         }
         if (serverAvailable) {
@@ -654,6 +702,16 @@ const Storage = (() => {
     async function setFavorite(imagePath, value) {
         if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
             await WailsBridge.setFavorite(imagePath, value);
+            // ★ 同步内存缓存（同 toggleFavorite 注释）
+            const favs = serverDataCache.favorites || [];
+            const idx = favs.indexOf(imagePath);
+            if (value && idx < 0) {
+                favs.push(imagePath);
+                serverDataCache.favorites = favs;
+            } else if (!value && idx >= 0) {
+                favs.splice(idx, 1);
+                serverDataCache.favorites = favs;
+            }
             return;
         }
         if (serverAvailable) {
@@ -680,6 +738,45 @@ const Storage = (() => {
         } else {
             await promisify(store, 'delete', imagePath);
         }
+    }
+
+    // ★ 批量设置/取消收藏：Wails 单事务 IPC,各模式都同步内存缓存
+    async function setFavoritesBatch(paths, value) {
+        if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
+            await WailsBridge.setFavoritesBatch(paths, value);
+            syncFavoritesCache(paths, value);
+            return;
+        }
+        if (serverAvailable) {
+            let favs = serverDataCache.favorites || [];
+            if (value) {
+                const set = new Set(favs);
+                for (const p of paths) set.add(p);
+                favs = [...set];
+            } else {
+                const set = new Set(paths);
+                favs = favs.filter(p => !set.has(p));
+            }
+            serverDataCache.favorites = favs;
+            markDirty();
+            return;
+        }
+        for (const p of paths) {
+            await setFavorite(p, value);
+        }
+    }
+
+    function syncFavoritesCache(paths, value) {
+        let favs = serverDataCache.favorites || [];
+        if (value) {
+            const set = new Set(favs);
+            for (const p of paths) set.add(p);
+            favs = [...set];
+        } else {
+            const set = new Set(paths);
+            favs = favs.filter(p => !set.has(p));
+        }
+        serverDataCache.favorites = favs;
     }
 
     // ==================== API 配置操作 ====================
@@ -865,8 +962,13 @@ const Storage = (() => {
 
     async function getAllPromptVersionCounts() {
         if (serverAvailable && typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
-            const result = await WailsBridge.getAllPromptVersionCounts();
-            return result || {};
+            try {
+                const result = await WailsBridge.getAllPromptVersionCounts();
+                return result || {};
+            } catch (e) {
+                console.warn('[Storage] 获取Prompt版本计数失败:', e);
+                return {};
+            }
         }
         const counts = {};
         let allVersions = [];
@@ -958,10 +1060,29 @@ const Storage = (() => {
             if (data.imageTags && data.imageTags.length > 0 && typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
                 await WailsBridge.importImageTags(data.imageTags);
             }
-            if (data.favorites && data.favorites.length > 0 && typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
-                for (const f of data.favorites) {
-                    const p = typeof f === 'string' ? f : f.imagePath || f;
-                    if (p) await WailsBridge.setFavorite(p, true);
+            if (data.favorites && data.favorites.length > 0) {
+                if (typeof WailsBridge !== 'undefined' && WailsBridge.isWails()) {
+                    // ★ 批量导入走单事务,并同步缓存(原来逐条 IPC 且不进缓存)
+                    const paths = data.favorites.map(f => typeof f === 'string' ? f : f.imagePath || f).filter(Boolean);
+                    if (paths.length > 0) {
+                        if (WailsBridge.setFavoritesBatch) {
+                            await WailsBridge.setFavoritesBatch(paths, true);
+                        } else {
+                            for (const p of paths) await WailsBridge.setFavorite(p, true);
+                        }
+                        const set = new Set(serverDataCache.favorites || []);
+                        for (const p of paths) set.add(p);
+                        serverDataCache.favorites = [...set];
+                    }
+                } else {
+                    // ★ 浏览器 server 模式:原来直接丢弃导入的收藏
+                    const existing = new Set(serverDataCache.favorites || []);
+                    for (const f of data.favorites) {
+                        const p = typeof f === 'string' ? f : f.imagePath || f;
+                        if (p) existing.add(p);
+                    }
+                    serverDataCache.favorites = [...existing];
+                    markDirty();
                 }
             }
             if (data.apiConfigs) serverDataCache.apiConfigs = data.apiConfigs;
@@ -1027,7 +1148,7 @@ const Storage = (() => {
         getRegisteredRoots,
         setRegisteredRoots,
         getAllTags, addTag, updateTag, deleteTag, getChildTags,
-        getTagsForImage, addTagToImage, removeTagFromImage, getImagesForTag,
+        getTagsForImage, addTagToImage, removeTagFromImage, getImagesForTag, setFavoritesBatch,
         isFavorite, toggleFavorite, getAllFavorites, setFavorite,
         getAllApiConfigs, addApiConfig, updateApiConfig, deleteApiConfig, getDefaultApiConfig,
         getPromptVersions, addPromptVersion, deletePromptVersion, updatePromptVersion, getAllPromptVersionCounts,
