@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/davidbyttow/govips/v2 v2.18.0
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/rwcarlsen/goexif v0.0.0-20190401172101-9e8deecbddbd
 	github.com/wailsapp/wails/v2 v2.12.0
 	go.etcd.io/bbolt v1.4.3

@@ -177,6 +177,12 @@ func main() {
 					}
 				}()
 				logStartupf("[启动任务] 开始后台启动任务...")
+				// ★ 恢复上次监听焦点：独立延迟执行，不依赖补扫完成
+				//（重启后无需先点开文件夹，监听自动挂到上次浏览的目录）
+				go func() {
+					time.Sleep(3 * time.Second)
+					app.restoreWatchFocus()
+				}()
 				app.ensureImageIndex()
 				logStartupf("[启动任务] ensureImageIndex 完成（已包含增量刷新）")
 				// app.repairSearchIndex()

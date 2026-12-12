@@ -242,6 +242,11 @@ func parseJPEG(data []byte) *ImageMetadata {
 	return universalParse(textChunks)
 }
 
+// ExtractEXIFText 导出版本：把原始 EXIF(TIFF) 字节转成可读文本。
+func ExtractEXIFText(data []byte) string {
+	return extractEXIFText(data)
+}
+
 func extractEXIFText(data []byte) string {
 	// 尝试找 JSON
 	str := string(data)
@@ -268,6 +273,12 @@ func extractEXIFText(data []byte) string {
 		}
 	}
 
+	// TIFF/EXIF 二进制（如 WebP 的 EXIF chunk）：提取其中的 ASCII 标签，
+	// 否则最后会把整个 TIFF 头当文本返回，界面上呈现为乱码。
+	if txt := parseTIFFASCIITags(data); txt != "" {
+		return txt
+	}
+
 	// 清理 null 字节
 	cleaned := strings.ReplaceAll(str, "\x00", " ")
 	cleaned = strings.TrimSpace(cleaned)
@@ -275,6 +286,82 @@ func extractEXIFText(data []byte) string {
 		return cleaned
 	}
 	return ""
+}
+
+// parseTIFFASCIITags 解析原始 TIFF(EXIF) 结构，返回其中全部 ASCII 类型
+// 标签值（如 DateTime / Make / Model），每行一条 "名称: 值"。数据不是 TIFF
+// 或没有 ASCII 标签时返回空串。
+func parseTIFFASCIITags(data []byte) string {
+	if len(data) < 8 {
+		return ""
+	}
+	var bo binary.ByteOrder = binary.LittleEndian
+	switch {
+	case string(data[0:4]) == "II\x2a\x00":
+	case string(data[0:4]) == "MM\x00\x2a":
+		bo = binary.BigEndian
+	default:
+		return ""
+	}
+
+	tagNames := map[uint16]string{
+		0x010F: "Make", 0x0110: "Model", 0x0131: "Software", 0x0132: "DateTime",
+		0x8298: "Copyright", 0x9003: "DateTimeOriginal", 0x9004: "DateTimeDigitized",
+		0x9c9b: "XPTitle", 0x9c9c: "XPComment", 0x9c9d: "XPAuthor",
+	}
+
+	var lines []string
+	seen := map[int]bool{}
+	// EXIF 的日期等标签位于 0x8769(EXIF IFD)、0x8825(GPS) 子 IFD 中，
+	// 主 IFD 的 next 链不经过它们，需要按标签指向依次遍历。
+	pending := []int{int(bo.Uint32(data[4:8]))}
+	for len(pending) > 0 {
+		ifdOff := pending[0]
+		pending = pending[1:]
+		for ifdOff > 0 && ifdOff+2 <= len(data) && !seen[ifdOff] {
+			seen[ifdOff] = true
+			n := int(bo.Uint16(data[ifdOff : ifdOff+2]))
+			if n > 512 || ifdOff+2+n*12+4 > len(data) {
+				break
+			}
+			for i := 0; i < n; i++ {
+				e := data[ifdOff+2+i*12:]
+				tag := bo.Uint16(e[0:2])
+				typ := bo.Uint16(e[2:4])
+				cnt := int(bo.Uint32(e[4:8]))
+				// 子 IFD 指针（LONG 类型）：入队待遍历
+				if typ == 4 && cnt == 1 && (tag == 0x8769 || tag == 0x8825 || tag == 0xA005) {
+					if sub := int(bo.Uint32(e[8:12])); sub > 0 && sub < len(data) {
+						pending = append(pending, sub)
+					}
+				}
+				if typ != 2 || cnt <= 0 || cnt > 1024 { // 只取 ASCII 类型
+					continue
+				}
+				var raw []byte
+				if cnt <= 4 {
+					raw = e[8 : 8+cnt]
+				} else {
+					off := int(bo.Uint32(e[8:12]))
+					if off+cnt > len(data) {
+						continue
+					}
+					raw = data[off : off+cnt]
+				}
+				s := strings.TrimSpace(strings.TrimRight(string(raw), "\x00"))
+				if s == "" || strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+					continue
+				}
+				name := tagNames[tag]
+				if name == "" {
+					name = fmt.Sprintf("Tag0x%04X", tag)
+				}
+				lines = append(lines, name+": "+s)
+			}
+			ifdOff = int(bo.Uint32(data[ifdOff+2+n*12 : ifdOff+6+n*12]))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // ==================== WebP 解析 ====================
@@ -298,8 +385,14 @@ func parseWebP(data []byte) *ImageMetadata {
 			break
 		}
 
-		if chunkType == "EXIF" || chunkType == "XMP " {
-			textChunks[chunkType] = string(data[offset+8 : offset+8+chunkSize])
+		if chunkType == "EXIF" {
+			// EXIF chunk 是原始 TIFF 二进制，必须先提取成可读文本；
+			// 直接入池会被泛化兜底当成提示词呈现为乱码。
+			if txt := extractEXIFText(data[offset+8 : offset+8+chunkSize]); txt != "" {
+				textChunks["exif"] = txt
+			}
+		} else if chunkType == "XMP " {
+			textChunks["XML:com.adobe.xmp"] = string(data[offset+8 : offset+8+chunkSize])
 		}
 
 		offset += 8 + chunkSize
@@ -546,7 +639,9 @@ func extractPrompts(pool []dataItem, result *ImageMetadata) {
 				text     string
 				priority int
 			}{val, getKeyPriority(keyLower, false)})
-		} else if len(val) > 20 {
+		} else if len(val) > 20 && !isBinaryJunk(val) && !strings.EqualFold(item.source, "exif") {
+			// EXIF 来源（拍摄时间等标签文本）不参与提示词兜底；
+			// EXIF UserComment 中的提示词走 JSON/parameters 分支解析。
 			allTextItems = append(allTextItems, val)
 		}
 	}
@@ -600,8 +695,22 @@ func extractPrompts(pool []dataItem, result *ImageMetadata) {
 	}
 }
 
-func isPromptKey(key string) bool {
-	patterns := []string{"prompt", "positive", "pos", "text", "caption", "description", "input_text", "positive_prompt", "pos_prompt"}
+// isBinaryJunk 判断一段文本是否是二进制数据（控制字符占比过高），
+// 用于避免把 EXIF 之类的二进制串兜底成提示词。
+func isBinaryJunk(s string) bool {
+	if s == "" {
+		return false
+	}
+	bad := 0
+	for _, r := range s {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
+			bad++
+		}
+	}
+	return bad*10 > len(s)
+}
+
+func isPromptKey(key string) bool {	patterns := []string{"prompt", "positive", "pos", "text", "caption", "description", "input_text", "positive_prompt", "pos_prompt"}
 	for _, p := range patterns {
 		if key == p || strings.HasSuffix(key, "."+p) {
 			return true
@@ -883,7 +992,10 @@ func ParseTextChunks(textChunks map[string]string) *ParsedParams {
 		//   （api-format 的 inputs.text 会被 ComfyUI 剥掉这些括号）。
 		if parsed != nil && parsed.SourceTool == "ComfyUI" {
 			if wfRaw, ok := textChunks["workflow"]; ok && wfRaw != "" {
-				if re := parseComfyUIJSON(json.RawMessage(paramText), json.RawMessage(wfRaw)); re != nil {
+				// paramText 可能含 ComfyUI 写入的 NaN 等非法数值，必须与
+				// parseParamText 一样先清理，否则这里 unmarshal 失败会用空
+				// 结果覆盖掉前面已经解析成功的提示词。
+				if re := parseComfyUIJSON(json.RawMessage(sanitizeComfyJSON(paramText)), json.RawMessage(wfRaw)); re != nil && (re.Prompt != "" || re.NegativePrompt != "") {
 					parsed = re
 				}
 				mergeWorkflowParams(parsed, wfRaw)
@@ -1122,11 +1234,59 @@ func mergeWorkflowParams(p *ParsedParams, wfRaw string) {
 
 // parseParamText 解析 parameters 或 prompt chunk 的文本内容，
 // 自动判断 JSON（SwarmUI/ComfyUI）、XMP、或 SD WebUI 纯文本格式。
+// sanitizeComfyJSON 把 ComfyUI 偶尔写入的非法 JSON 数值 NaN / Infinity /
+// -Infinity（出现在 is_changed 等字段）替换为 null。不清理的话整个 prompt
+// chunk 无法 unmarshal，节点图解析被跳过，泛化回退会把整段 JSON 当成提示词。
+func sanitizeComfyJSON(s string) string {
+	if !strings.Contains(s, "NaN") && !strings.Contains(s, "Infinity") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inStr, esc := false, false
+	for i := 0; i < len(s); {
+		c := s[i]
+		if inStr {
+			b.WriteByte(c)
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inStr = false
+			}
+			i++
+			continue
+		}
+		switch {
+		case c == '"':
+			inStr = true
+			b.WriteByte(c)
+			i++
+		case c == 'N' && strings.HasPrefix(s[i:], "NaN"):
+			b.WriteString("null")
+			i += 3
+		case c == '-' && strings.HasPrefix(s[i:], "-Infinity"):
+			b.WriteString("null")
+			i += 9
+		case c == 'I' && strings.HasPrefix(s[i:], "Infinity"):
+			b.WriteString("null")
+			i += 8
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
 func parseParamText(raw string) *ParsedParams {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
+	raw = sanitizeComfyJSON(raw)
 
 	// JSON 格式（SwarmUI sui_image_params、ComfyUI 节点图）
 	if strings.HasPrefix(raw, "{") {

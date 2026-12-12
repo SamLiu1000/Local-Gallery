@@ -186,6 +186,32 @@ func whiteBalanceName(n int) string {
 	}
 }
 
+// looksLikeExifTagDump 判断 extractEXIFText 输出是否全是 "标签: 值" 形式的
+// EXIF ASCII 标签（与 internal/metadata.parseTIFFASCIITags 的命名一致）。
+// 这种文本是相机/软件写入的元数据而非提示词，不应进入参数解析。
+func looksLikeExifTagDump(txt string) bool {
+	prefixes := []string{"DateTime", "Make", "Model", "Software", "Copyright", "Tag0x"}
+	for _, line := range strings.Split(txt, "\n") {
+		trimmed := strings.TrimSpace(line)
+		idx := strings.Index(trimmed, ": ")
+		if idx <= 0 {
+			return false
+		}
+		name := trimmed[:idx]
+		matched := false
+		for _, p := range prefixes {
+			if strings.HasPrefix(name, p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseMetadataFast 快速解析 PNG 元数据（逐块流式读取）
 // 委托给 metadata.ParseTextChunks，返回旧版 map 格式以保持向后兼容
 func (a *App) ParseMetadataFast(filePath string) map[string]interface{} {
@@ -454,7 +480,13 @@ func (a *App) parseWebPToLegacy(filePath string) map[string]interface{} {
 			if chunkType == "XMP " {
 				textChunks["xmp"] = string(chunkData)
 			} else {
-				textChunks["parameters"] = string(chunkData)
+				// EXIF chunk 是原始 TIFF 二进制，必须先转成可读文本再入池，
+				// 否则会被 SD WebUI 文本解析当成提示词，界面呈现为乱码。
+				if txt := metadata.ExtractEXIFText(chunkData); txt != "" && !looksLikeExifTagDump(txt) {
+					// 纯 EXIF 标签（拍摄时间等）不含提示词，不进入参数解析；
+					// EXIF 内嵌 JSON/参数提示词（UserComment）才作为参数文本。
+					textChunks["parameters"] = txt
+				}
 			}
 		}
 

@@ -1116,17 +1116,10 @@ body.file-op-pending .tree-node-header:hover {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-/* 已开启子文件夹预览的文件夹名高亮 */
+/* 已开启子文件夹预览的文件夹名高亮（强调色混半，明度减半，不加圆点） */
 .tree-label-preview {
-    color: var(--accent);
+    color: color-mix(in srgb, var(--accent) 50%, var(--text-primary, inherit));
     font-weight: 600;
-}
-.tree-label-preview::before {
-    content: '●';
-    font-size: 8px;
-    margin-right: 4px;
-    vertical-align: middle;
-    color: var(--accent);
 }
 
 /* 文件夹右键刷新进行中：名称旁显示旋转指示器 */
@@ -1250,7 +1243,48 @@ body.file-op-pending .tree-node-header:hover {
     opacity: 0.7;
     pointer-events: none;
 }
-/* 引导线：盒体加宽为点击识别区（12px），视觉细虚线居中于 16px 紧贴文件夹行 */
+/* ★ 预览子树的层级引导线（完整树形）：竖线逐层贯穿 + 横线连接到文件夹行 +
+   末位 └ 转折收尾。线色用 --tree-line-color（各主题已定义），比强调色柔和。 */
+/* 1. 竖线：每个子节点自带，贯穿其全高（含其展开的孙容器，天然形成阶梯） */
+.tree-children-preview > .tree-node {
+    position: relative;
+}
+.tree-children-preview > .tree-node::before {
+    content: '';
+    position: absolute;
+    left: 9px;
+    top: 0;
+    bottom: 0;
+    border-left: 1px dashed var(--tree-line-color);
+    opacity: 0.8;
+    pointer-events: none;
+}
+/* 2. 末位子节点：竖线只画到该行中线，形成 └ 转折收尾；
+     若其子树展开（孙容器可见），竖线贯通全高交给孙层接力 */
+.tree-children-preview > .tree-node:last-child::before {
+    bottom: 50%;
+}
+.tree-children-preview > .tree-node:last-child:has(> .tree-children:not([style*="none"]))::before {
+    bottom: 0;
+}
+/* 3. 横线：从竖线水平连到文件夹行（箭头/图标前）。
+     竖线位于本节点内 left:9px，行首与本节点左缘对齐，故横线也从 9px 起 */
+.tree-children-preview > .tree-node > .tree-node-header::before {
+    content: '';
+    position: absolute;
+    left: 9px;
+    top: 50%;
+    width: 13px;
+    border-top: 1px dashed var(--tree-line-color);
+    opacity: 0.8;
+    pointer-events: none;
+}
+/* 悬停该分支时引导线微亮，提示层级归属 */
+.tree-children-preview > .tree-node:hover::before,
+.tree-children-preview > .tree-node:hover > .tree-node-header::before {
+    opacity: 1;
+}
+/* 4. 引导线点击区（点击=拉绳子回家）：保留交互盒体，视觉线改由上方伪元素统一绘制 */
 .tree-guide {
     position: absolute;
     top: 0;
@@ -1261,17 +1295,7 @@ body.file-op-pending .tree-node-header:hover {
     cursor: pointer;
 }
 .tree-guide::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 8px; /* 8 + 8 = 16px：与文件夹行紧贴 */
-    border-left: 1px dashed var(--accent);
-    opacity: 0.7;
-    transition: opacity var(--transition);
-}
-.tree-guide:hover::before {
-    opacity: 1;
+    display: none;
 }
 
 /* 子文件夹缩略图预览条（4 个横排小窗格，不满 4 张时用占位格补齐） */
@@ -5859,9 +5883,15 @@ body.mobile .image-viewer-container.fullscreen .image-viewer-shortcuts {
     background: var(--accent, #e94560);
 }
 
-/* ==================== 收纳夹：横向半透明长条 ==================== */
+/* ==================== 收纳夹：无底色行 + 固定色立体图标 ==================== */
 .folder-bin {
     margin: 4px 0;
+    /* 立体图标的固定配色（经典文件夹暖黄，不跟随主题）。
+       背板/描边用不透明深橙黄：半透明深色在暗色主题背景上会"融掉"看不见 */
+    --bin-front-top: #ffd98a;
+    --bin-front-bottom: #f0a52e;
+    --bin-back: #c9861f;
+    --bin-edge: rgba(120, 75, 10, 0.55);
 }
 .folder-bin-bar {
     display: flex;
@@ -5872,15 +5902,14 @@ body.mobile .image-viewer-container.fullscreen .image-viewer-shortcuts {
     min-height: 34px;
     padding: 4px 10px;
     border-radius: var(--radius-md, 8px);
-    background: var(--tint-10);
-    border: 1px solid var(--tint-25);
-    backdrop-filter: blur(2px);
+    /* 无底色：与普通文件夹行视觉一致，靠加粗名称+立体图标区分 */
+    background: transparent;
+    border: 1px solid transparent;
     cursor: pointer;
     transition: background 150ms ease, border-color 150ms ease;
 }
 .folder-bin-bar:hover {
-    background: var(--tint-16);
-    border-color: var(--tint-40);
+    background: var(--bg-hover);
 }
 .folder-bin-bar.drag-over-bin {
     background: var(--tint-28);
@@ -5901,10 +5930,30 @@ body.mobile .image-viewer-container.fullscreen .image-viewer-shortcuts {
     display: flex;
     align-items: center;
 }
+/* ★ 立体收纳夹图标：背板 + 渐变前板 + 顶部高光，固定经典文件夹暖黄色，
+   颜色取自 .folder-bin 上定义的 --bin-front-* / --bin-back 变量。 */
+.folder-bin-bar .bin-icon svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.28));
+}
+.folder-bin-bar .bin-icon .bin-folder-back {
+    fill: var(--bin-back, #c9861f);
+}
+.folder-bin-bar .bin-icon .bin-folder-front {
+    fill: url(#binFolderGrad);
+    stroke: var(--bin-edge, rgba(120, 75, 10, 0.55));
+    stroke-width: 0.5;
+}
+.folder-bin-bar .bin-icon .bin-folder-shine {
+    fill: rgba(255, 255, 255, 0.35);
+}
 .folder-bin-bar .bin-name {
-    font-weight: 600;
+    font-weight: 700; /* 加粗：收纳夹名称的强调（唯一的突出元素） */
     font-size: 13px;
-    color: var(--text-primary, #e8eaed);
+    /* 跟随主题强调色（不减半） */
+    color: var(--accent);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -5942,6 +5991,7 @@ body.mobile .image-viewer-container.fullscreen .image-viewer-shortcuts {
 .folder-bin-children {
     margin: 2px 0 6px 14px;
     padding-left: 6px;
+    /* 导流线：与普通层级引导线一致的中性色 */
     border-left: 2px solid var(--tint-25);
 }
 

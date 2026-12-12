@@ -23,6 +23,7 @@ import (
 
 	"local-gallery/internal/database"
 
+	"github.com/fsnotify/fsnotify"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 	"go.etcd.io/bbolt"
 )
@@ -65,6 +66,17 @@ type App struct {
 	// ★ 目录修改时间缓存：refresh 时跳过"自身 mtime 未变"的叶子目录（其文件都未变），
 	//   把刷新从 O(所有文件) 降为 O(变化的目录)。持久化到磁盘，重启后不重扫未变部分。
 	dirMtimes map[string]int64 // 规范化目录路径(正斜杠) -> 目录 mtime(毫秒)
+
+	// ★ 文件系统监听（app_watch.go）：文件变化自动触发最小范围增量刷新，
+	//   免去用户手动点"刷新"。watchedDirs/watchPending 的 key 均为小写完整路径。
+	fileWatcher  *fsnotify.Watcher
+	watchMu      sync.Mutex
+	watchedDirs  map[string]bool
+	watchPending map[string]*time.Timer
+	watchFocusCh  chan string // 焦点切换请求（容量 1，去重只保留最新）
+	watchFocusDir string     // 当前监听焦点（相同焦点重复请求直接跳过）
+	// 轮询兜底（fsnotify 事件在部分环境收不到）：定时 stat 焦点根+一层子目录 mtime
+	watchPollCancel chan struct{}
 
 	imageDB    *database.ImageDB
 	userDataDB *database.UserDataDB
@@ -869,6 +881,7 @@ func (a *App) RemoveFolder(path string) *ScanResult {
 	a.mu.Lock()
 	delete(a.registeredRoots, matchedPath)
 	delete(a.folderTypes, matchedPath)
+	a.watchRemoveTree(matchedPath) // ★ 同步卸载该根子树的文件监听
 	if a.userDataDB != nil {
 		a.userDataDB.RemoveRoot(matchedPath)
 	}
@@ -1290,6 +1303,12 @@ func (a *App) FullRescanFolder(rootPath string) (result *ScanResult) {
 			fmt.Printf("[幽灵清理] 打开的文件夹已不存在，自动清理子树: %s\n", normalizedFolder)
 			a.pruneFolderKeys([]string{normalizedFolder})
 			return &ImageListResult{Items: []SafeImage{}, Total: 0, Offset: offset, Limit: limit}
+		}
+
+		// ★ 焦点式文件监听（app_watch.go）：首屏打开文件夹时把监听焦点切到它，
+		//   该文件夹内的文件增删会被自动感知并增量刷新，无需手动点"刷新"。
+		if offset == 0 {
+			go a.watchFocus(folder)
 		}
 
 		// ★ 共存修复：按绝对路径前缀查询，不依赖"记录归属哪个根"。
@@ -2630,6 +2649,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	a.stopFileWatchers() // ★ 先停文件监听，避免退出过程中再触发增量刷新
 	if a.httpServer != nil {
 		a.httpServer.Shutdown(context.Background())
 	}

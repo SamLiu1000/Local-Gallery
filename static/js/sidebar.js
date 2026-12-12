@@ -6717,7 +6717,19 @@ const Sidebar = (() => {
 
         const icon = document.createElement('span');
         icon.className = 'bin-icon';
-        icon.innerHTML = '<span class="icon icon-folder"></span>';
+        // ★ 立体收纳夹图标（背板+渐变前板+高光），样式与配色见 style.css 的 .bin-icon 规则
+        icon.innerHTML =
+            '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+            '<defs>' +
+            '<linearGradient id="binFolderGrad" x1="0" y1="0" x2="0" y2="1">' +
+            '<stop offset="0" style="stop-color:var(--bin-front-top, #ffd98a)"/>' +
+            '<stop offset="1" style="stop-color:var(--bin-front-bottom, #f0a52e)"/>' +
+            '</linearGradient>' +
+            '</defs>' +
+            '<path class="bin-folder-back" d="M2.5 7.2c0-.94.76-1.7 1.7-1.7h4.6c.45 0 .88.18 1.2.5l1.2 1.2h8.6c.94 0 1.7.76 1.7 1.7v2.35H2.5z"/>' +
+            '<path class="bin-folder-front" d="M3.2 10.6h17.6c.6 0 1 .57.84 1.15l-1.7 6.35c-.24.9-.95 1.5-1.9 1.5H5.96c-.95 0-1.66-.6-1.9-1.5l-1.7-6.35c-.16-.58.24-1.15.84-1.15z"/>' +
+            '<rect class="bin-folder-shine" x="3.6" y="10.9" width="16.8" height="1.3" rx="0.65"/>' +
+            '</svg>';
 
         const name = document.createElement('span');
         name.className = 'bin-name';
